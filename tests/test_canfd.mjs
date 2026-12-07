@@ -289,7 +289,7 @@ await test('can.js handles SSE frames, 6 filters, direction-isolated merge, TX i
     projectRevision: '2',
     capabilities: { can: true, rawSend: { canFd: false } },
     limits: { maxSendBytes: 1048576 },
-    server: { name: 'EmbeddedDebugTerminal', version: '0.8.2' },
+    server: { name: 'EmbeddedDebugTerminal', version: '0.8.3' },
     session: { expiresAtUs: '9999999999999' },
     serverTimeUs: '1000000',
     project: {
@@ -529,4 +529,93 @@ await test('can.js handles SSE frames, 6 filters, direction-isolated merge, TX i
   // Check matchesCanFilter / computeCanDisplayRows exports directly
   assert.equal(matchesCanFilter({ subChannel: 0, direction: 'rx', frameType: 'data', format: 'standard', protocol: 'can', brs: false, id: 0x55, idHex: '0x055' }, { sub: '', id: '55', dir: 'rx', type: '', fmt: '', proto: 'can' }), true);
   assert.equal(computeCanDisplayRows([], {}, false).length, 0);
+
+  // CAN workbench open/close button
+  assert.equal(get('can-btn-conn').textContent, '关闭设备');
+  assert.equal(get('can-btn-edit').disabled, true);
+  apiResponses.push((path) => {
+    assert.equal(path, '/channels/can-1/close');
+    return { body: { operation: { id: 'op-close-1', state: 'succeeded' } } };
+  });
+  await get('can-btn-conn').click();
+});
+
+await test('v0.8.3 serial port scan distinguishes CANFD devices, parses ZLG string & edits draft filters', async () => {
+  apiResponses.push({
+    body: {
+      ports: [
+        { portName: 'COM3', friendlyName: 'USB-SERIAL CH340 (COM3)', isCanDevice: false },
+        { portName: 'COM8', friendlyName: 'USB 串行设备 (COM8)', isCanDevice: true, canModelCode: 'UCANFD-100', canChannelCount: 1, canDeviceType: 42, canDeviceIndex: 0 },
+      ],
+    },
+  });
+
+  openChannelDialog({ type: 'serial' });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(get('ch-port-chips').children.length, 2);
+
+  // Clicking ZQWL COM8 shows switch-to-CANFD suggestion bar
+  await get('ch-port-chips').children[1].click();
+  assert.equal(get('ch-port-can-hint').hidden, false);
+
+  apiResponses.push({
+    body: {
+      devices: [{
+        vid: 0x3562, pid: 0x0101, portName: 'COM8', friendlyName: 'ZQWL (COM8)',
+        modelCode: 'UCANFD-100', modelName: 'USB-CANFD 单通道', channelCount: 1,
+        supportsCanFd: true, zlgDeviceType: 42, deviceIndex: 0,
+      }],
+      zlgDll: { available: false, path: '', message: 'not found' },
+    },
+  });
+  await get('ch-port-switch-can').click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(get('ch-type').value, 'canFd');
+  assert.equal(get('ch-can-port').value, 'COM8');
+  assert.equal(get('ch-can-devtype').value, '42');
+  assert.equal(get('ch-can-chcount').value, '1');
+
+  // Reverse parse custom ZLG baud string inside add-channel subconfig
+  get('ch-can-sub-zlgstr').value = '(60,03800E05,01800803)';
+  apiResponses.push((path, body) => {
+    assert.equal(path, '/can/calc-baud');
+    assert.equal(body.customBaudString, '(60,03800E05,01800803)');
+    return {
+      body: {
+        arbTiming: { brp: 3, tseg1: 14, tseg2: 5, sjw: 1 },
+        dataTiming: { brp: 1, tseg1: 8, tseg2: 3, sjw: 1 },
+        customBaudString: '(60,03800E05,01800803)',
+      },
+    };
+  });
+  await get('ch-can-sub-parse').click();
+  assert.equal(get('ch-can-sub-custom').checked, true);
+  assert.equal(get('ch-can-sub-abr').value, '3');
+  assert.equal(get('ch-can-sub-dbr').value, '1');
+
+  // Edit draft 14-group filters right from Add Channel wizard
+  await get('ch-can-sub-fltbtn').click();
+  assert.equal(get('dlg-can-filters').open, true);
+  get('can-flt-cfg-en').checked = true;
+  get('can-flt-cfg-rows').children[0].querySelector('[data-role="en"]').checked = true;
+  get('can-flt-cfg-rows').children[0].querySelector('[data-role="acc"]').value = '0x123';
+  get('can-flt-cfg-rows').children[0].querySelector('[data-role="msk"]').value = '0x7FF';
+  await get('form-can-filters').fire('submit');
+  assert.equal(get('dlg-can-filters').open, false);
+
+  apiResponses.push((path, body) => {
+    assert.equal(path, '/channels');
+    assert.equal(body.settings.channels[0].filterEnabled, true);
+    assert.equal(body.settings.channels[0].filters.length, 1);
+    assert.equal(body.settings.channels[0].filters[0].acceptId, 0x123);
+    assert.equal(body.settings.channels[0].customBaud, true);
+    assert.equal(body.settings.channels[0].arbTiming.brp, 3);
+    return {
+      status: 201,
+      body: { channel: { id: 'can-2', displayName: 'CANFD COM8', type: 'canFd', settings: body.settings }, projectRevision: '3' },
+    };
+  });
+  get('ch-name').value = 'CANFD COM8';
+  await get('form-channel').fire('submit');
+  assert.equal(get('dlg-channel').open, false);
 });

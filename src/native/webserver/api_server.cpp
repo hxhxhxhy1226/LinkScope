@@ -21,6 +21,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -506,11 +507,31 @@ void ApiServer::Impl::addRoutes() {
             writeResult(res, okResult(e.snapshot(c.session.expiresAtUs)));
           }));
   svr.Get("/api/v1/serial-ports", route(A::Session, B::None, nullptr, [](Ctx&, Response& res) {
+            std::unordered_map<std::string, hal::CanDeviceInfo> canByPort;
+            for (const hal::CanDeviceInfo& d : hal::enumerateCanDevices()) {
+              std::string upper = d.portName;
+              for (char& ch : upper)
+                ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+              if (!upper.empty()) canByPort.emplace(std::move(upper), d);
+            }
             Json ports = Json::array();
             for (const hal::SerialPortInfo& p : hal::enumerateSerialPorts()) {
               Json item = Json::object();
               item["portName"] = p.portName;
               item["friendlyName"] = p.friendlyName;
+              std::string upper = p.portName;
+              for (char& ch : upper)
+                ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+              const auto it = canByPort.find(upper);
+              if (it != canByPort.end()) {
+                item["isCanDevice"] = true;
+                item["canModelCode"] = it->second.modelCode;
+                item["canChannelCount"] = it->second.channelCount;
+                item["canDeviceType"] = it->second.zlgDeviceType;
+                item["canDeviceIndex"] = it->second.deviceIndex;
+              } else {
+                item["isCanDevice"] = false;
+              }
               ports.push_back(std::move(item));
             }
             Json body = Json::object();

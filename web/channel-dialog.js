@@ -54,6 +54,7 @@ let dialogVersion = 0;
 let step = 1;
 let canDraft = defaultCanFdSettings();
 let activeCanSub = 0;
+let pendingSerialCanSwitch = null;
 const typeCards = new Map();
 
 const type = () => $('ch-type').value;
@@ -191,6 +192,7 @@ function saveCurrentCanSubFromDom() {
     sjw: readNum('ch-can-sub-dsjw', cur.dataTiming.sjw),
   };
   cur.customBaudString = ($('ch-can-sub-zlgstr')?.value || '').trim();
+  if ($('ch-can-sub-flten')) cur.filterEnabled = !!$('ch-can-sub-flten').checked;
 }
 
 function syncCanFormConstraints() {
@@ -343,10 +345,67 @@ function renderCanSubSection() {
     fld('ch-can-sub-dt1', '数据 TSEG1 (1–16)', numIn('ch-can-sub-dt1', 1, 16, sub.dataTiming.tseg1)),
     fld('ch-can-sub-dt2', '数据 TSEG2 (1–8)', numIn('ch-can-sub-dt2', 1, 8, sub.dataTiming.tseg2)),
     fld('ch-can-sub-dsjw', '数据 SJW (1–4)', numIn('ch-can-sub-dsjw', 1, 4, sub.dataTiming.sjw)),
-    fld('ch-can-sub-zlgstr', 'ZLG 自定义波特率字符串（可选）', el('input', {
-      id: 'ch-can-sub-zlgstr', class: 'mono', value: sub.customBaudString || '',
-      placeholder: '(60,03800E05,01800803)', oninput: () => saveCurrentCanSubFromDom(),
-    }), 'fld wide'));
+    fld('ch-can-sub-zlgstr', 'ZLG 自定义波特率字符串（可选）', el('div', { class: 'with-btn' },
+      el('input', {
+        id: 'ch-can-sub-zlgstr', class: 'mono', value: sub.customBaudString || '',
+        placeholder: '(60,03800E05,01800803)', oninput: () => saveCurrentCanSubFromDom(),
+      }),
+      el('button', {
+        type: 'button',
+        id: 'ch-can-sub-parse',
+        class: 'small btn-plain',
+        text: '反解填入',
+        onclick: async () => {
+          const raw = ($('ch-can-sub-zlgstr')?.value || '').trim();
+          if (!raw) { toast('请先输入自定义波特率字符串'); return; }
+          try {
+            const { data } = await api('POST', '/can/calc-baud', { customBaudString: raw });
+            if (activeCanSub !== 3 && $('ch-can-sub-custom')) $('ch-can-sub-custom').checked = true;
+            if (data.arbTiming) {
+              if ($('ch-can-sub-abr')) $('ch-can-sub-abr').value = String(data.arbTiming.brp);
+              if ($('ch-can-sub-at1')) $('ch-can-sub-at1').value = String(data.arbTiming.tseg1);
+              if ($('ch-can-sub-at2')) $('ch-can-sub-at2').value = String(data.arbTiming.tseg2);
+              if ($('ch-can-sub-asjw')) $('ch-can-sub-asjw').value = String(data.arbTiming.sjw);
+            }
+            if (data.dataTiming) {
+              if ($('ch-can-sub-dbr')) $('ch-can-sub-dbr').value = String(data.dataTiming.brp);
+              if ($('ch-can-sub-dt1')) $('ch-can-sub-dt1').value = String(data.dataTiming.tseg1);
+              if ($('ch-can-sub-dt2')) $('ch-can-sub-dt2').value = String(data.dataTiming.tseg2);
+              if ($('ch-can-sub-dsjw')) $('ch-can-sub-dsjw').value = String(data.dataTiming.sjw);
+            }
+            if (data.customBaudString && $('ch-can-sub-zlgstr')) $('ch-can-sub-zlgstr').value = data.customBaudString;
+            syncCanFormConstraints();
+            saveCurrentCanSubFromDom();
+            toast('已反解并填入位定时参数');
+          } catch (err) {
+            showError('settings.customBaudString', errorText(err), 'canFd');
+          }
+        },
+      })), 'fld wide'));
+
+  const fltChk = el('input', {
+    type: 'checkbox',
+    id: 'ch-can-sub-flten',
+    onchange: () => saveCurrentCanSubFromDom(),
+  });
+  fltChk.checked = !!sub.filterEnabled;
+  const activeFltCount = Array.isArray(sub.filters) ? sub.filters.filter((r) => r && r.enabled).length : 0;
+  const fltBtn = el('button', {
+    type: 'button',
+    id: 'ch-can-sub-fltbtn',
+    class: 'small btn-plain',
+    text: `滤波设置（${activeFltCount} 组）`,
+    onclick: () => emit('openCanFiltersDraft', {
+      subIndex: activeCanSub,
+      filterEnabled: !!(($('ch-can-sub-flten')?.checked) ?? sub.filterEnabled),
+      filters: Array.isArray(sub.filters) ? sub.filters : [],
+      onSave: (en, rules) => {
+        sub.filterEnabled = !!en;
+        sub.filters = Array.isArray(rules) ? rules : [];
+        renderCanSubSection();
+      },
+    }),
+  });
 
   body.replaceChildren(
     fld('ch-can-sub-proto', '协议模式', protoSel),
@@ -358,6 +417,9 @@ function renderCanSubSection() {
       el('label', { class: 'check' }, resChk, '内置 120 Ω 终端电阻')),
     fld('ch-can-sub-arb', '仲裁域波特率', arbSel),
     fld('ch-can-sub-data', '数据域波特率', dataSel),
+    el('div', { class: 'fld wide can-custom-row' },
+      el('label', { class: 'check' }, fltChk, `启用 CAN${activeCanSub} 硬件滤波（14 组掩码）`),
+      fltBtn),
     el('div', { class: 'fld wide can-custom-row' },
       el('label', { class: 'check' }, customChk, activeCanSub === 3 ? 'CAN3 仅支持常用波特率' : '启用自定义位定时 (60 MHz)'),
       calcBtn),
@@ -414,6 +476,9 @@ function fill(ch, opts) {
   populateCanDeviceTypeSelect();
   canDraft = ch && ch.type === 'canFd' ? cloneCanSettings(ch.settings) : defaultCanFdSettings();
   if (!ch && opts.portName) canDraft.portName = opts.portName;
+  if (!ch && opts.deviceType) canDraft.deviceType = Number(opts.deviceType);
+  if (!ch && opts.deviceIndex != null) canDraft.deviceIndex = Number(opts.deviceIndex);
+  if (!ch && opts.channelCount) resizeCanDraftChannels(Number(opts.channelCount), true);
   if ($('ch-can-driver')) $('ch-can-driver').value = canDraft.driverMode;
   if ($('ch-can-port')) $('ch-can-port').value = canDraft.portName;
   if ($('ch-can-devtype')) $('ch-can-devtype').value = String(canDraft.deviceType);
@@ -640,6 +705,9 @@ function showError(field, text, t) {
 async function refreshPorts() {
   const note = $('ch-port-note');
   const chips = $('ch-port-chips');
+  const canHint = $('ch-port-can-hint');
+  pendingSerialCanSwitch = null;
+  if (canHint) canHint.hidden = true;
   note.textContent = '正在刷新串口…';
   try {
     const { data } = await api('GET', '/serial-ports');
@@ -650,11 +718,28 @@ async function refreshPorts() {
         type: 'button',
         class: 'port-chip',
         title: p.friendlyName || p.portName,
-        onclick: () => { $('ch-port').value = p.portName; clearError(); },
+        onclick: () => {
+          $('ch-port').value = p.portName;
+          clearError();
+          if (canHint && $('ch-port-can-msg')) {
+            if (p.isCanDevice) {
+              pendingSerialCanSwitch = p;
+              $('ch-port-can-msg').textContent = `${p.portName} 识别为 ${p.canModelCode || 'ZQWL'} CANFD 设备，建议作为 CAN / CANFD 通道添加：`;
+              canHint.hidden = false;
+            } else {
+              pendingSerialCanSwitch = null;
+              canHint.hidden = true;
+            }
+          }
+        },
       }, el('span', { class: 'mono', text: p.portName }),
+      p.isCanDevice ? el('span', { class: 'can-chip-tag', text: `CANFD · ${p.canModelCode || 'ZQWL'}` }) : null,
       p.friendlyName && p.friendlyName !== p.portName ? el('span', { class: 'chip-desc', text: p.friendlyName.replace(/\s*\(COM\d+\)\s*$/i, '') }) : null)));
     }
-    note.textContent = ports.length ? `发现 ${ports.length} 个串口，点击可直接填入：` : '未发现串口：检查连接线和驱动后再刷新';
+    const canCount = ports.filter((p) => p.isCanDevice).length;
+    note.textContent = ports.length
+      ? `发现 ${ports.length} 个串口${canCount ? `（含 ${canCount} 个 ZQWL CANFD 设备，已标出）` : ''}，点击可直接填入：`
+      : '未发现串口：检查连接线和驱动后再刷新';
   } catch (e) {
     if (chips) chips.hidden = true;
     note.textContent = `✕ 刷新失败：${errorText(e)}`;
@@ -825,6 +910,24 @@ export function initChannelDialog() {
     else if (step === 2 && type() === 'canFd') scanCanDevices();
   });
   $('ch-rtt-mode').addEventListener('change', () => { showType(); clearError(); });
+  $('ch-port-switch-can')?.addEventListener('click', () => {
+    const p = pendingSerialCanSwitch;
+    if (!p) return;
+    $('ch-type').value = 'canFd';
+    if ($('ch-can-port')) $('ch-can-port').value = p.portName || '';
+    if ($('ch-can-devtype') && p.canDeviceType) $('ch-can-devtype').value = String(p.canDeviceType);
+    if ($('ch-can-chcount') && p.canChannelCount) $('ch-can-chcount').value = String(p.canChannelCount);
+    if ($('ch-can-devidx') && p.canDeviceIndex != null) $('ch-can-devidx').value = String(p.canDeviceIndex);
+    canDraft.portName = p.portName || '';
+    if (p.canDeviceType) canDraft.deviceType = Number(p.canDeviceType);
+    if (p.canDeviceIndex != null) canDraft.deviceIndex = Number(p.canDeviceIndex);
+    if (p.canChannelCount) resizeCanDraftChannels(p.canChannelCount, true);
+    renderCanSubSection();
+    showType();
+    clearError();
+    if ($('ch-port-can-hint')) $('ch-port-can-hint').hidden = true;
+    scanCanDevices();
+  });
   $('ch-scan-can')?.addEventListener('click', scanCanDevices);
   $('ch-can-driver')?.addEventListener('change', () => { syncCanFormConstraints(); clearError(); });
   $('ch-can-devtype')?.addEventListener('change', (e) => {

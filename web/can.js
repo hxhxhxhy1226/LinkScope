@@ -39,6 +39,7 @@ let visibleCache = [];
 // Modal state
 let activeFilterChannelId = null;
 let activeFilterSub = 0;
+let filterDraftOpts = null;
 let activeSubcfgChannelId = null;
 let activeSubcfgIdx = 0;
 let calcApplyCallback = null;
@@ -216,6 +217,24 @@ function renderHeaderAndCards(ch, rt, st) {
   for (const id of ['can-btn-start-all', 'can-btn-stop-all', 'can-btn-reset']) {
     if ($(id)) $(id).disabled = !running || !!lock || posting;
   }
+
+  const state = (rt && rt.state) || 'stopped';
+  const connBtn = $('can-btn-conn');
+  if (connBtn) {
+    const connMeta = {
+      stopped: ['打开设备', true, false],
+      opening: ['取消连接', false, false],
+      running: ['关闭设备', false, false],
+      error: ['关闭清理', false, false],
+      closing: ['正在断开…', false, true],
+    }[state] || ['打开设备', true, false];
+    setText(connBtn, connMeta[0]);
+    connBtn.classList.toggle('btn-green', connMeta[1]);
+    connBtn.classList.toggle('btn-red', !connMeta[1]);
+    connBtn.disabled = !!lock || posting || connMeta[2];
+  }
+  const editBtn = $('can-btn-edit');
+  if (editBtn) editBtn.disabled = state !== 'stopped' || !!lock || posting;
 
   const count = Number(s.channelCount || 1);
   const subSel = $('can-flt-sub');
@@ -661,13 +680,17 @@ function renderFilterRows(subCfg) {
 function openFiltersDialog() {
   const ch = channelById(S.selectedChannelId);
   if (!ch || ch.type !== 'canFd') return;
+  filterDraftOpts = null;
   activeFilterChannelId = ch.id;
   const st = getStore(ch);
   const count = Number((ch.settings && ch.settings.channelCount) || 1);
   const subSel = $('can-flt-cfg-sub');
   subSel.replaceChildren(...Array.from({ length: count }, (_, i) => option(String(i), `CAN${i}`)));
+  subSel.disabled = false;
   activeFilterSub = 0;
   subSel.value = '0';
+  if ($('can-flt-cfg-flash-wrap')) $('can-flt-cfg-flash-wrap').hidden = false;
+  setText($('can-flt-cfg-apply'), '应用滤波器');
 
   const loadSub = () => {
     const cfg = st.subConfigs[activeFilterSub] || defaultCanSubChannel(true);
@@ -685,17 +708,29 @@ function openFiltersDialog() {
   openDialog($('dlg-can-filters'));
 }
 
+function openFiltersDraftDialog(opts) {
+  if (!opts) return;
+  filterDraftOpts = opts;
+  activeFilterChannelId = null;
+  activeFilterSub = Number(opts.subIndex || 0);
+  const subSel = $('can-flt-cfg-sub');
+  subSel.replaceChildren(option(String(activeFilterSub), `CAN${activeFilterSub}`));
+  subSel.value = String(activeFilterSub);
+  subSel.disabled = true;
+  if ($('can-flt-cfg-flash-wrap')) $('can-flt-cfg-flash-wrap').hidden = true;
+  $('can-flt-cfg-en').checked = !!opts.filterEnabled;
+  renderFilterRows({ filters: Array.isArray(opts.filters) ? opts.filters : [] });
+  $('can-flt-cfg-err').hidden = true;
+  $('can-flt-cfg-apply').disabled = false;
+  setText($('can-flt-cfg-apply'), '保存到配置');
+  setText($('can-flt-cfg-note'), '编辑通道初始化滤波器配置，保存通道并连接后将下发到设备。');
+  openDialog($('dlg-can-filters'));
+}
+
 async function applyFiltersSubmit(e) {
   e.preventDefault();
-  const ch = channelById(activeFilterChannelId);
-  const rt = ch && runtime(ch.id);
   const errBox = $('can-flt-cfg-err');
   errBox.hidden = true;
-  if (!ch || !rt || rt.state !== 'running' || sendLock()) {
-    errBox.textContent = '✕ 通道未连接，不能下发硬件滤波器';
-    errBox.hidden = false;
-    return;
-  }
   const rows = [...$('can-flt-cfg-rows').children];
   const parsedEnabled = [];
   for (let i = 0; i < rows.length; i++) {
@@ -711,9 +746,26 @@ async function applyFiltersSubmit(e) {
     if (mskR.error) { errBox.textContent = `✕ 第 ${i} 组掩码：${mskR.error}`; errBox.hidden = false; return; }
     parsedEnabled.push({ enabled: true, extended: ext, acceptId: accR.value, mask: mskR.value });
   }
+  const filterEnabled = !!$('can-flt-cfg-en').checked;
+  if (filterDraftOpts) {
+    const cb = filterDraftOpts.onSave;
+    filterDraftOpts = null;
+    if (typeof cb === 'function') cb(filterEnabled, parsedEnabled);
+    closeDialog($('dlg-can-filters'));
+    toast(`CAN${activeFilterSub} 滤波配置已保存（${parsedEnabled.length} 组）`);
+    return;
+  }
+
+  const ch = channelById(activeFilterChannelId);
+  const rt = ch && runtime(ch.id);
+  if (!ch || !rt || rt.state !== 'running' || sendLock()) {
+    errBox.textContent = '✕ 通道未连接，不能下发硬件滤波器';
+    errBox.hidden = false;
+    return;
+  }
   const body = {
     channelIndex: activeFilterSub,
-    filterEnabled: !!$('can-flt-cfg-en').checked,
+    filterEnabled,
     filters: parsedEnabled,
     saveToFlash: !!$('can-flt-cfg-flash').checked,
   };
@@ -1028,6 +1080,33 @@ export function initCan() {
     const mod = await import('./channel-dialog.js');
     mod.openChannelDialog({ type: 'canFd' });
   });
+  $('can-btn-conn')?.addEventListener('click', async () => {
+    const ch = channelById(S.selectedChannelId);
+    if (!ch || ch.type !== 'canFd' || posting || sendLock()) return;
+    const state = (runtime(ch.id) || {}).state || 'stopped';
+    if (state === 'closing') return;
+    const action = state === 'stopped' ? 'open' : 'close';
+    posting = true;
+    render();
+    try {
+      const { data } = await api('POST', `/channels/${seg(ch.id)}/${action}`);
+      const op = await trackOp(data.operation);
+      if (op && op.state === 'succeeded') toast(action === 'open' ? `${channelName(ch)} 已连接` : `${channelName(ch)} 已断开`);
+      else toast(`✕ 操作失败：${(op && op.error && op.error.message) || '结果未知'}`);
+    } catch (err) {
+      toast(`✕ 操作失败：${errorText(err)}`);
+    } finally {
+      posting = false;
+      render();
+    }
+  });
+  $('can-btn-edit')?.addEventListener('click', async () => {
+    const ch = channelById(S.selectedChannelId);
+    const state = (runtime(ch?.id) || {}).state || 'stopped';
+    if (!ch || ch.type !== 'canFd' || state !== 'stopped') return;
+    const mod = await import('./channel-dialog.js');
+    mod.openChannelDialog({ channel: ch });
+  });
   $('can-btn-info')?.addEventListener('click', openInfoDialog);
   $('can-info-close')?.addEventListener('click', () => closeDialog($('dlg-can-info')));
   $('can-btn-start-all')?.addEventListener('click', () => {
@@ -1116,7 +1195,8 @@ export function initCan() {
 
   // Filter dialog controls
   $('form-can-filters')?.addEventListener('submit', applyFiltersSubmit);
-  $('can-flt-cfg-cancel')?.addEventListener('click', () => closeDialog($('dlg-can-filters')));
+  $('can-flt-cfg-cancel')?.addEventListener('click', () => { filterDraftOpts = null; closeDialog($('dlg-can-filters')); });
+  $('dlg-can-filters')?.addEventListener('close', () => { filterDraftOpts = null; });
   $('can-flt-cfg-clear')?.addEventListener('click', () => {
     for (const row of $('can-flt-cfg-rows').children) {
       const en = row.querySelector('[data-role="en"]');
@@ -1168,6 +1248,36 @@ export function initCan() {
       },
     });
   });
+  $('can-sc-parse')?.addEventListener('click', async () => {
+    const errBox = $('can-subcfg-err');
+    if (errBox) errBox.hidden = true;
+    const raw = ($('can-sc-zlgstr')?.value || '').trim();
+    if (!raw) {
+      if (errBox) { errBox.textContent = '✕ 请先输入 ZLG 自定义波特率字符串'; errBox.hidden = false; }
+      return;
+    }
+    try {
+      const { data } = await api('POST', '/can/calc-baud', { customBaudString: raw });
+      if (activeSubcfgIdx !== 3) $('can-sc-custom').checked = true;
+      if (data.arbTiming) {
+        $('can-sc-abr').value = String(data.arbTiming.brp);
+        $('can-sc-at1').value = String(data.arbTiming.tseg1);
+        $('can-sc-at2').value = String(data.arbTiming.tseg2);
+        $('can-sc-asjw').value = String(data.arbTiming.sjw);
+      }
+      if (data.dataTiming) {
+        $('can-sc-dbr').value = String(data.dataTiming.brp);
+        $('can-sc-dt1').value = String(data.dataTiming.tseg1);
+        $('can-sc-dt2').value = String(data.dataTiming.tseg2);
+        $('can-sc-dsjw').value = String(data.dataTiming.sjw);
+      }
+      if (data.customBaudString) $('can-sc-zlgstr').value = data.customBaudString;
+      syncSubcfgConstraints(channelById(activeSubcfgChannelId), activeSubcfgIdx);
+      toast('已反解并填入位定时参数');
+    } catch (err) {
+      if (errBox) { errBox.textContent = `✕ 反解失败：${errorText(err)}`; errBox.hidden = false; }
+    }
+  });
 
   // Baudrate calculator dialog controls
   $('form-can-calc')?.addEventListener('submit', runBaudCalc);
@@ -1216,6 +1326,7 @@ export function initCan() {
     if (ev.busState === 'busOff') toast(`CAN${ev.subChannel} 进入 Bus-Off 状态（TEC ${ev.txErrorCount} / REC ${ev.rxErrorCount}）`);
   });
   on('openCanCalculator', openCanCalculator);
+  on('openCanFiltersDraft', openFiltersDraftDialog);
   on('project', (ev) => {
     if (ev && (ev.cause === 'load' || ev.instanceChanged || ev.projectChanged)) {
       canStore.clear();

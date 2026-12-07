@@ -85,7 +85,7 @@
   <section class="picker channel-bar sub" aria-labelledby="picker-title">
     <div class="sub-hd">
       <div class="sub-brand-title">LinkScope</div>
-      <p>嵌入式调试助手 · <span id="side-version">v0.8.2</span></p>
+      <p>嵌入式调试助手 · <span id="side-version">v0.8.3</span></p>
     </div>
     <div class="picker-head sub-sec">
       <h2 id="picker-title">通道</h2>
@@ -365,6 +365,8 @@
             <span id="can-hw-badge" class="pill-badge" hidden></span>
           </div>
           <div class="can-head-actions">
+            <button type="button" id="can-btn-conn" class="small btn-green">打开设备</button>
+            <button type="button" id="can-btn-edit" class="small btn-plain">编辑配置</button>
             <button type="button" id="can-btn-info" class="small btn-plain">设备信息</button>
             <button type="button" id="can-btn-start-all" class="small btn-green">全启</button>
             <button type="button" id="can-btn-stop-all" class="small btn-red">全停</button>
@@ -943,6 +945,10 @@
             </div>
             <span id="ch-port-note" class="hint" aria-live="polite"></span>
             <div id="ch-port-chips" class="port-chips" hidden></div>
+            <div id="ch-port-can-hint" class="can-port-hint" hidden>
+              <span id="ch-port-can-msg"></span>
+              <button type="button" id="ch-port-switch-can" class="small btn-green">改用 CAN / CANFD 通道</button>
+            </div>
           </div>
           <div class="fld">
             <label for="ch-baud" class="fl">波特率</label>
@@ -1194,11 +1200,12 @@
       <div class="can-flt-bar">
         <label class="fld-inline">子通道 <select id="can-flt-cfg-sub" class="compact-sel mono"></select></label>
         <label class="check"><input type="checkbox" id="can-flt-cfg-en">启用本通道硬件滤波</label>
-        <label class="check"><input type="checkbox" id="can-flt-cfg-flash">保存到 Flash</label>
+        <label id="can-flt-cfg-flash-wrap" class="check"><input type="checkbox" id="can-flt-cfg-flash">保存到 Flash</label>
         <span class="spacer"></span>
         <button type="button" id="can-flt-cfg-exact" class="small btn-plain">全精确掩码</button>
         <button type="button" id="can-flt-cfg-clear" class="small btn-plain">清空全部</button>
       </div>
+      <p class="hint can-flt-help">掩码说明（对应位 1=参与比对，0=忽略）：标准帧精确 0x7FF、范围 0x010~0x01F 填 ID=0x010 掩码=0x7F0；扩展帧精确 0x1FFFFFFF。</p>
       <div class="table-wrap can-flt-table-wrap">
         <table class="grid tb can-flt-table">
           <thead>
@@ -1290,7 +1297,10 @@
           </div>
           <div class="fld wide">
             <label for="can-sc-zlgstr" class="fl">ZLG 自定义波特率字符串（可选）</label>
-            <input id="can-sc-zlgstr" class="mono" placeholder="(60,03800E05,01800803)">
+            <div class="with-btn">
+              <input id="can-sc-zlgstr" class="mono" placeholder="(60,03800E05,01800803)">
+              <button type="button" id="can-sc-parse" class="small btn-plain">反解填入</button>
+            </div>
           </div>
         </div>
       </div>

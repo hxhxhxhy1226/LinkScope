@@ -332,9 +332,21 @@ async function refreshPorts() {
     const { data } = await api('GET', '/serial-ports');
     const ports = data.ports || [];
     $('port-list').replaceChildren(...ports.map((p) => el('li', {}, el('span', { class: 'mono', text: p.portName }),
-      el('span', { class: 'sub', text: p.friendlyName || '' }),
-      el('button', { type: 'button', class: 'small', onclick: () => openChannelDialog({ type: 'serial', portName: p.portName }) }, `添加 ${p.portName}`))));
-    setText($('port-note'), ports.length ? `发现 ${ports.length} 个串口` : '未发现串口：检查连接线和驱动后再刷新');
+      el('span', { class: 'sub', text: p.isCanDevice ? `[CANFD · ${p.canModelCode || 'ZQWL'}] ${p.friendlyName || ''}` : (p.friendlyName || '') }),
+      p.isCanDevice
+        ? el('button', {
+          type: 'button',
+          class: 'small btn-green',
+          onclick: () => openChannelDialog({
+            type: 'canFd',
+            portName: p.portName,
+            deviceType: p.canDeviceType,
+            channelCount: p.canChannelCount,
+            deviceIndex: p.canDeviceIndex,
+          }),
+        }, `添加 CAN/CANFD ${p.portName}`)
+        : el('button', { type: 'button', class: 'small', onclick: () => openChannelDialog({ type: 'serial', portName: p.portName }) }, `添加 ${p.portName}`))));
+    setText($('port-note'), ports.length ? `发现 ${ports.length} 个端口` : '未发现串口：检查连接线和驱动后再刷新');
   } catch (e) { setText($('port-note'), `✕ 刷新失败：${errorText(e)}`); }
 }
 

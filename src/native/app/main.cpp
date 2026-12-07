@@ -10,10 +10,12 @@
 #include <shellapi.h>
 #include <windowsx.h>
 
+#include <cwchar>
 #include <memory>
 #include <string>
 #include <system_error>
 #include <thread>
+#include <vector>
 
 #include "app/file_dialog.h"
 #include "core/auth.h"
@@ -62,29 +64,86 @@ void showMessage(const wchar_t* text, UINT icon) {
   MessageBoxW(nullptr, text, EDT_PRODUCT_NAME_W, MB_OK | icon | MB_SETFOREGROUND);
 }
 
-// Returns the mutex when this process is the one to run. Otherwise asks the running
-// instance to open a new page and returns nullptr, with *notified telling whether that
-// worked. An instance that is still starting (no window yet) or exiting (window title
-// cleared) is waited for, up to kInstanceWaitMs.
+std::wstring currentExePath() {
+  std::vector<wchar_t> buf(MAX_PATH, L'\0');
+  for (;;) {
+    const DWORD n = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+    if (n == 0) return {};
+    if (n < buf.size() - 1) return std::wstring(buf.data(), n);
+    if (buf.size() >= 32768) return {};
+    buf.resize(buf.size() * 2, L'\0');
+  }
+}
+
+std::wstring processExePath(DWORD pid) {
+  if (pid == 0) return {};
+  const HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+  if (!proc) return {};
+  std::vector<wchar_t> buf(MAX_PATH, L'\0');
+  std::wstring out;
+  for (;;) {
+    DWORD size = static_cast<DWORD>(buf.size());
+    if (QueryFullProcessImageNameW(proc, 0, buf.data(), &size)) {
+      out.assign(buf.data(), size);
+      break;
+    }
+    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || buf.size() >= 32768) break;
+    buf.resize(buf.size() * 2, L'\0');
+  }
+  CloseHandle(proc);
+  return out;
+}
+
+// Returns the mutex when this process is the one to run. Otherwise checks whether the
+// running instance comes from a different executable path (older/other build): if so,
+// offers to close the old instance gracefully and launch this one; otherwise asks the
+// running instance to open a new page and returns nullptr.
 HANDLE acquireInstance(bool* notified) {
   *notified = false;
   const UINT openMsg = RegisterWindowMessageW(kOpenPageMessage);
-  const ULONGLONG deadline = GetTickCount64() + kInstanceWaitMs;
+  const std::wstring selfPath = currentExePath();
+  bool promptedUpgrade = false;
+  bool replacingOld = false;
+  ULONGLONG deadline = GetTickCount64() + kInstanceWaitMs;
   for (;;) {
     const HANDLE mutex = CreateMutexW(nullptr, FALSE, kMutexName);
     const DWORD err = GetLastError();
     if (mutex && err != ERROR_ALREADY_EXISTS) return mutex;
     if (mutex) CloseHandle(mutex);
     const HWND other = FindWindowW(kWindowClass, EDT_PRODUCT_NAME_W);
-    if (other && openMsg) {
+    if (other) {
+      if (replacingOld) {
+        if (GetTickCount64() >= deadline) return nullptr;
+        Sleep(100);
+        continue;
+      }
       DWORD pid = 0;
       GetWindowThreadProcessId(other, &pid);
-      // The user just started this process, so it may pass its right to bring a window
-      // to the foreground on to the running instance (and through it to the browser).
-      if (pid) AllowSetForegroundWindow(pid);
-      if (PostMessageW(other, openMsg, 0, 0)) {
-        *notified = true;
-        return nullptr;
+      const std::wstring otherPath = processExePath(pid);
+      if (!promptedUpgrade && !selfPath.empty() && !otherPath.empty() &&
+          _wcsicmp(selfPath.c_str(), otherPath.c_str()) != 0) {
+        promptedUpgrade = true;
+        const std::wstring msg =
+            L"检测到另一版本的程序正在后台运行：\n" + otherPath +
+            L"\n\n是否退出旧版本并立即启动当前版本（v" + str::widen(EDT_VERSION_STRING) +
+            L"）？\n（选择“否”将继续打开旧版本页面）";
+        if (MessageBoxW(nullptr, msg.c_str(), EDT_PRODUCT_NAME_W,
+                        MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND) == IDYES) {
+          replacingOld = true;
+          PostMessageW(other, WM_CLOSE, 0, 0);
+          deadline = GetTickCount64() + kInstanceWaitMs;
+          Sleep(150);
+          continue;
+        }
+      }
+      if (openMsg) {
+        // The user just started this process, so it may pass its right to bring a window
+        // to the foreground on to the running instance (and through it to the browser).
+        if (pid) AllowSetForegroundWindow(pid);
+        if (PostMessageW(other, openMsg, 0, 0)) {
+          *notified = true;
+          return nullptr;
+        }
       }
     }
     if (GetTickCount64() >= deadline) return nullptr;
@@ -107,7 +166,8 @@ bool showTrayIcon(Host* host) {
   nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
   nid.uCallbackMessage = kTrayCallback;
   nid.hIcon = host->icon;
-  lstrcpynW(nid.szTip, EDT_PRODUCT_NAME_W, ARRAYSIZE(nid.szTip));
+  const std::wstring tip = std::wstring(EDT_PRODUCT_NAME_W) + L" v" + str::widen(EDT_VERSION_STRING);
+  lstrcpynW(nid.szTip, tip.c_str(), ARRAYSIZE(nid.szTip));
   // NIM_ADD fails while the taskbar is not ready yet (the caller retries) and when the
   // icon is still there (e.g. after a taskbar DPI change), in which case it is updated.
   if (!Shell_NotifyIconW(NIM_ADD, &nid) && !Shell_NotifyIconW(NIM_MODIFY, &nid)) return false;
@@ -357,6 +417,7 @@ int run(HINSTANCE instance, HANDLE* mutex) {
     ChangeWindowMessageFilterEx(host.hwnd, host.taskbarCreatedMsg, MSGFLT_ALLOW, nullptr);
   if (host.openPageMsg)
     ChangeWindowMessageFilterEx(host.hwnd, host.openPageMsg, MSGFLT_ALLOW, nullptr);
+  ChangeWindowMessageFilterEx(host.hwnd, WM_CLOSE, MSGFLT_ALLOW, nullptr);
   if (!showTrayIcon(&host)) SetTimer(host.hwnd, kTrayRetryTimer, kTrayRetryMs, nullptr);
   openPage(&host, true);
 
