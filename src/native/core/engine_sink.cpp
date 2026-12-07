@@ -467,7 +467,7 @@ const char* busStateString(zqwl::BusState s) {
 }
 }  // namespace
 
-void Engine::Impl::onCanFrame(ChannelRuntime& rt, Instance&, const hal::CanFrameEvent& ev,
+void Engine::Impl::onCanFrame(ChannelRuntime& rt, Instance& inst, const hal::CanFrameEvent& ev,
                               int64_t) {
   const size_t n = ev.frame.type == zqwl::FrameType::Remote ? 0 : ev.frame.dlc;
   if (ev.isTx) {
@@ -476,7 +476,11 @@ void Engine::Impl::onCanFrame(ChannelRuntime& rt, Instance&, const hal::CanFrame
   } else {
     rt.rxBytes += n;
     ++rt.rxEvents;
+    if (ev.frame.channel < 4) {
+      inst.can.rxFrameCounter[ev.frame.channel].fetch_add(1, std::memory_order_relaxed);
+    }
   }
+  logCanFrameIfCapturing(inst, ev);
   emitCanFrameEvent(rt, ev, std::string());
 }
 
@@ -529,6 +533,7 @@ void Engine::Impl::onCanStatus(ChannelRuntime& rt, Instance& inst,
 void Engine::Impl::onStopped(ChannelRuntime& rt, Instance& inst, bool orderly, const hal::Error& reason,
                              int64_t monoUs) {
   if (rt.state != ChState::Running) return;
+  signalCanBackgroundStop(inst);
   flushAll(rt, inst, monoUs);
   for (const auto& entry : inst.peers) {
     Json j = Json::object();

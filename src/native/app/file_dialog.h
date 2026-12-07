@@ -24,6 +24,12 @@ class FileDialogPicker final : public engine::PathPicker {
   std::optional<std::wstring> pickSave(const std::wstring& suggestedName,
                                        const std::wstring& currentPath,
                                        std::string* error) override;
+  std::optional<std::wstring> pickSaveFile(const std::wstring& title,
+                                           const std::wstring& filterLabel,
+                                           const std::wstring& filterSpec,
+                                           const std::wstring& defaultExt,
+                                           const std::wstring& suggestedName,
+                                           std::string* error) override;
   // Any thread: closes an open dialog as cancelled; every later pick returns cancelled.
   void cancel() override;
 

@@ -1,5 +1,20 @@
 # 开发与验证记录
 
+## 0.9.0 · CAN/CANFD 完整功能套件（分组/0ms 全速发送、实时落盘、总线负载图、错误历史、波特率自动识别、双通道中继）
+
+2026-12-07 在 Windows 11 x64（MinGW-w64 GCC 13.1.0、CMake 4.2.2、Node.js `v24.16.0`）上完成与 `ZQWL-USB-CANFD-Tool V1.3.8` 功能对标的最终软件版本 `v0.9.0`（保留 `v0.8.4` 随包 `drivers/zlgcan.dll` 动态加载及全部既有功能；不含官方警告高风险的固件升级页）。
+
+| 功能与验证项 | 实际实现与验证结果 |
+|---|---|
+| 后端高精发送调度（`CanTxScheduler`） | 新增 `POST /api/v1/channels/:id/can/tx-task/{start,stop}` 与 SSE `can.txTask`，支持单帧（含 `0 ms` 全速发送与循环次数/-1 持续发送、帧 ID/数据段逐帧递增）及**分组批量发送**（最多 200 条、独立勾选、子通道/帧格式/协议/BRS/DLC/Hex/行间延时、轮周期 `0 ms`~`3600000 ms`、工程持久化及 JSON 导入/导出）。 |
+| 原生流式实时落盘（`CanDiskLogger`） | 新增 `POST /api/v1/channels/:id/can/capture/{start,stop}`、`SSE can.capture` 与 `FileDialogPicker::pickSaveFile` 原生保存弹窗，支持 UTF-8 BOM CSV 与对齐 TXT 实时写入及按 MB 自动分卷（`_part002`…）。 |
+| 总线负载图、错误历史与双通道中继 | 新增可折叠多子通道 0–100% Canvas 负载趋势图（`#can-load-panel`）、10,000 条错误帧历史弹窗与 CSV 导出（`#dlg-can-errors`，含一键总线复位；同时注明 `zlgcan.dll` 下底层部分固件 TEC/REC 常报 `0` 的行为差异）及双通道中继选择器（`disabled` / `ch0ToCh1` / `ch1ToCh0` / `bidirectional`）。 |
+| 波特率自动识别向导（`CanBaudDetector`） | 新增 `POST /api/v1/channels/:id/can/detect-baud/{start,stop}` 与 `SSE can.detect`，支持快捷模式（15 组仲裁 + 11 组数据常用预设）与全范围 BRP（`1..1024`，自定义采样点与 SJW）扫描、暂停/停止及识别结果一键回填应用。 |
+| C++ / Node / 安全审计回归 | Release 全目标编译 0 警告；CTest **12/12 套件通过**（其中 `test_engine_canfd` **6/6 用例、117 项检查，0 失败**）；Node.js 前端回归 **136/136 通过**（`test_web` 21 + `test_file_send` 63 + `test_waveform` 33 + `test_send_workflow` 15 + `test_canfd` 4，0 失败）；`node --check` 覆盖 24 个 JS 脚本全过；CSP/XSS 静态检查 0 违规；`objdump -p` 确认 `EmbeddedDebugTerminal.exe` 仅静态依赖 Windows 系统 DLL（含 `ADVAPI32.dll`、`bcrypt.dll`、`IPHLPAPI.DLL`、`KERNEL32.dll`、`api-ms-win-crt-*`、`ole32.dll`、`SETUPAPI.dll`、`SHELL32.dll`、`USER32.dll`、`WS2_32.dll`），无 `zlgcan.dll` 或 MinGW 运行时静态绑定；随包 `drivers/zlgcan.dll` SHA-256 校验一致（`A7265C680E57471F4E577E4482CF0DDE8AC82E53575C23B45FBFE0A8ED1695AA`）。注：`tools/test_browser.mjs` 已通过 `node --check` 语法校验，因本环境未安装外部 `playwright-core` 依赖，本次未执行真实浏览器 E2E。 |
+| 真实硬件验收清单（`FD-100K` 等实机） | 1) 单台无对端节点时请在发送区或子通道模式选用 `自发自收（环回）` 验证闭环收发、负载曲线与实时 CSV/TXT 落盘；2) 连接对端设备并正确接入 `CANH`/`CANL` 与 `120 Ω` 终端电阻时再切回 `正常发送`，观察 `错误历史` 与一键 `复位`；3) 若待测总线未知波特率，打开 `波特率识别` 点击开始，确认识别并一键回填。 |
+
+便携交付目录与校验留档：`release/EmbeddedDebugTerminal-0.9.0-win64/`、`release/EmbeddedDebugTerminal-0.9.0-win64.zip`、`release/SHA256SUMS-0.9.0.txt`、`release/PACKAGE_VERIFICATION-0.9.0.json`。
+
 ## 0.8.1 · 去除顶部冗余通道下拉、压缩发送区布局、一键收起与高密度日志视口
 
 2026-12-04 在 Windows 11 x64（MinGW-w64 GCC 13.1.0、CMake 4.2.2、Ninja 1.13.2、Node.js `v24.16.0`、Google Chrome `158.0.8127.108`）上完成终端工具栏与底部发送栏高密度空间优化及全量自动化回归。

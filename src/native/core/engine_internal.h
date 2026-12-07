@@ -24,6 +24,10 @@
 
 namespace edt::engine {
 
+class CanDiskLogger;
+class CanTxScheduler;
+class CanBaudDetector;
+
 enum class ChState { Stopped, Opening, Running, Error, Closing };
 const char* toString(ChState s);  // "stopped", "opening", "running", "error", "closing"
 
@@ -114,6 +118,10 @@ struct Instance {
     std::array<zqwl::BusState, 4> lastBusState{};
     std::array<uint8_t, 4> lastTec{};
     std::array<uint8_t, 4> lastRec{};
+    std::array<std::atomic<uint64_t>, 4> rxFrameCounter{};
+    std::shared_ptr<CanDiskLogger> logger;
+    std::shared_ptr<CanTxScheduler> txScheduler;
+    std::shared_ptr<CanBaudDetector> baudDetector;
   } can;
 };
 
@@ -252,6 +260,7 @@ struct Engine::Impl {
   std::condition_variable projectCv;
   bool projectBusy = false;  // a load or save is queued or running
   bool projectQuit = false;
+  std::atomic<bool> captureDialogBusy{false};
 
   // ---- events and operations (mu held) ----
   void emit(const char* type, Json payload);
@@ -338,6 +347,10 @@ struct Engine::Impl {
                    int64_t monoUs);
   void emitCanFrameEvent(ChannelRuntime& rt, const hal::CanFrameEvent& ev,
                          const std::string& operationId);
+  void logCanFrameIfCapturing(Instance& inst, const hal::CanFrameEvent& ev);
+  Json canTxTaskJson(const Instance& inst) const;
+  Json canCaptureJson(const Instance& inst) const;
+  Json canDetectJson(const Instance& inst) const;
   void onStopped(ChannelRuntime& rt, Instance& inst, bool orderly, const hal::Error& reason, int64_t monoUs);
 
   // ---- project worker (engine_project.cpp) ----
@@ -349,5 +362,9 @@ struct Engine::Impl {
 // "p-<n>" for a peer ID; parsePeerId() accepts exactly ^p-[1-9][0-9]*$.
 std::string peerIdString(uint64_t peerId);
 bool parsePeerId(const std::string& s, uint64_t& out);
+
+// Non-blocking atomic stop signal (safe under Impl::mu) and unlocked join+close (call without mu).
+void signalCanBackgroundStop(Instance& inst);
+void stopCanBackgroundTasksUnlocked(Instance& inst);
 
 }  // namespace edt::engine

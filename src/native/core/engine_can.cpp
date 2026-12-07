@@ -164,6 +164,9 @@ Json Engine::Impl::canRuntimeJson(const ChannelRuntime& rt) const {
   j["deviceInfo"] = std::move(dev);
   j["repeaterMode"] = hal::toString(c.repeaterMode);
   j["subChannels"] = subChannelArrayJson(c.status);
+  j["txTask"] = canTxTaskJson(*rt.inst);
+  j["capture"] = canCaptureJson(*rt.inst);
+  j["detect"] = canDetectJson(*rt.inst);
   return j;
 }
 
@@ -239,6 +242,7 @@ void Engine::Impl::runCanSend(ChannelRuntime& rt, Job& job, std::unique_lock<std
     ev.echoed = false;
     ev.wallUs = clock::wallUs();
     const ops::Operation* op = seq != 0 ? ops.findSeq(seq) : nullptr;
+    logCanFrameIfCapturing(*inst, ev);
     emitCanFrameEvent(rt, ev, op ? op->id : std::string());
   }
   Json res = Json::object();

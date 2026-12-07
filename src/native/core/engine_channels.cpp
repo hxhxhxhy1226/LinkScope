@@ -140,8 +140,8 @@ void Engine::Impl::requestClose(ChannelRuntime& rt, uint64_t opSeq) {
     if (rt.inst) rt.inst->cancelOpen = true;
   } else if (rt.state == ChState::Running) {
     cancelPendingWork(rt, clock::monotonicUs());
-    // requestStop() never blocks (hal/transport.h), so it is safe under the lock; a
-    // write in progress returns early with "stopping".
+    // Signal background CAN scheduler / baudrate detector & transport stop atomically under mu.
+    if (rt.inst) signalCanBackgroundStop(*rt.inst);
     if (rt.inst && rt.inst->transport) rt.inst->transport->requestStop();
   }
   setState(rt, ChState::Closing, std::nullopt);

@@ -1,8 +1,8 @@
 # 开发与架构说明
 
-**v0.8.1 功能与架构说明，保留首版基础契约。** 当前目录提供 C++17 原生源码、离线页面、固定版本依赖、CMake 构建和测试。本文说明实现边界，不承诺未经实测的性能或设备兼容性；实际版本验证证据及真实硬件/干净机未实测项以 [验证记录](VERIFICATION.md) 为准。
+**v0.9.0 功能与架构说明，保留首版基础契约。** 当前目录提供 C++17 原生源码、离线页面、固定版本依赖、CMake 构建和测试。本文说明实现边界，不承诺未经实测的性能或设备兼容性；实际版本验证证据及真实硬件/干净机未实测项以 [验证记录](VERIFICATION.md) 为准。
 
-## v0.8.1 范围
+## v0.9.0 范围
 
 产品运行于 Windows 10/11。用户在系统默认浏览器中操作；本机 C++17 服务独占设备 I/O、Modbus 交易和工程文件。REST 用来发命令，SSE（服务器发送事件）用来观察状态与数据。运行时不依赖 Qt、Electron、WebView、Node.js 或 npm；界面不是设备状态的事实来源。
 
@@ -13,8 +13,9 @@
 | TCP 客户端 | 向已连接的对端收发字节流 | TCP 客户端手动请求，按连接匹配应答 |
 | TCP 服务端 | 监听和接入分开；手动发送须选择一个已连接对端 | 可按连接解析观察到的报文，不模拟从站、不自动应答 |
 | UDP | 每次收发一个数据报，记录端点 | 仅原始数据，不解释为 Modbus TCP |
+| CAN / CANFD（0.9.0） | ZQWL USB-CDC 原生协议与可选动态加载 `drivers/zlgcan.dll`，支持 1/2/4 通道 | 专用 CAN/CANFD 帧工作台，不支持原始字节或 Modbus 解析 |
 
-当前版本含原始终端、J-Link RTT、数据筛选、手动 Modbus、工程读写和 Windows 通知区域入口；v0.7.0 增加全编码帧尾换行/校验、单条循环、多条指令、文件分包、波形和串口 DTR/RTS 控制。自动发送是原始字节调度，不是 Modbus 自动交易。Modbus 周期交易、设备自动重连、脚本化写入、CAN 和长期无损磁盘抓包仍在本次范围之外。使用入口与操作边界见 [使用说明](GETTING_STARTED.md)。
+当前版本含原始终端、J-Link RTT、数据筛选、手动 Modbus、CAN / CANFD 全功能工作台（分组/0 ms 调度、实时 CSV/TXT 写盘、负载曲线、错误统计、波特率识别与双通道中继）、工程读写和 Windows 通知区域入口；`EmbeddedDebugTerminal.exe` 不静态链接任何第三方 CAN 动态库，仅在选用 `zlgcan` 模式时于运行时动态加载同目录 `drivers/zlgcan.dll`。Modbus 周期交易、设备自动重连和固件升级仍在本次范围之外。使用入口与操作边界见 [使用说明](GETTING_STARTED.md)。
 
 ## 架构与目录
 
@@ -36,6 +37,7 @@ flowchart LR
 | [引擎](../src/native/core/)、[HAL](../src/native/hal/) | 通道配置、状态、事件序列和 worker；Win32 串口与 Winsock 运行实例持有句柄、缓冲及取消信号。 |
 | [协议](../src/native/protocol/)、[工程](../src/native/project/) | 与 UI 无关的 Modbus 编解码/匹配；工程校验、加载、原子保存。 |
 | [离线页面](../web/)、[依赖](../third_party/)、[测试](../tests/) | 浏览器状态、发送与波形；固定版本依赖、许可证、契约和集成测试。 |
+| [zqwl_canfd](../src/native/protocol/zqwl_canfd.h)、[engine_can_adv](../src/native/core/engine_can_adv.cpp)、[can.js](../web/can.js) | ZQWL V1.05 协议编解码与 60 MHz 定时计算、后端全速/分组调度/实时写盘/波特率识别，以及 CAN 工作台控制器。 |
 | [checksum.js](../web/checksum.js)、[sendbar.js](../web/sendbar.js)、[ops.js](../web/ops.js) | 统一字节流水线、页面共享发送 owner/在途门禁、终态等待与工程请求队列。 |
 | [multisend.js](../web/multisend.js)、[file-send.js](../web/file-send.js)、[waveform.js](../web/waveform.js) | 多条草稿与自动序列、惰性 Blob 分片、按来源隔离的有界解析与绘制。 |
 

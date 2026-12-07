@@ -48,6 +48,22 @@ class PathPicker {
   virtual std::optional<std::wstring> pickSave(const std::wstring& suggestedName,
                                                const std::wstring& currentPath,
                                                std::string* error) = 0;
+  // Generic save-file picker (e.g. real-time CSV/TXT capture logs). Default returns an
+  // error so existing test stubs need not override it.
+  virtual std::optional<std::wstring> pickSaveFile(const std::wstring& title,
+                                                   const std::wstring& filterLabel,
+                                                   const std::wstring& filterSpec,
+                                                   const std::wstring& defaultExt,
+                                                   const std::wstring& suggestedName,
+                                                   std::string* error) {
+    (void)title;
+    (void)filterLabel;
+    (void)filterSpec;
+    (void)defaultExt;
+    (void)suggestedName;
+    if (error) *error = "当前环境不支持原生保存文件对话框";
+    return std::nullopt;
+  }
   // Called from another thread when the program exits: closes an open dialog as
   // cancelled, and every later pick returns cancelled at once. Never undone.
   virtual void cancel() = 0;
@@ -97,6 +113,12 @@ class Engine {
   ApiResult canApplyFilters(const std::string& channelId, const Json& body);
   ApiResult canSetRepeater(const std::string& channelId, const Json& body);
   ApiResult canCalculateBaud(const Json& body);
+  ApiResult canStartTxTask(const std::string& channelId, const Json& body);
+  ApiResult canStopTxTask(const std::string& channelId);
+  ApiResult canStartCapture(const std::string& channelId, const Json& body);
+  ApiResult canStopCapture(const std::string& channelId);
+  ApiResult canStartBaudDetect(const std::string& channelId, const Json& body);
+  ApiResult canStopBaudDetect(const std::string& channelId);
   ApiResult getOperation(const std::string& operationId);
   ApiResult updateSettings(const Json& body);
   ApiResult loadProject(const Json& body);

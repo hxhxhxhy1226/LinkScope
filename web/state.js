@@ -318,6 +318,18 @@ export function applyEvent(ev) {
       recordError(ev.channelId);
       emit('canError', ev);
       break;
+    case 'can.txTask':
+      if (rt) rt.can = { ...(rt.can || {}), txTask: ev };
+      emit('canTxTask', ev);
+      break;
+    case 'can.capture':
+      if (rt) rt.can = { ...(rt.can || {}), capture: ev };
+      emit('canCapture', ev);
+      break;
+    case 'can.detect':
+      if (rt) rt.can = { ...(rt.can || {}), detect: ev };
+      emit('canDetect', ev);
+      break;
     case 'project.updated': {
       const before = S.selectedChannelId;
       if (ev.cause === 'load') { S.projectEpoch++; resetMetrics(); }

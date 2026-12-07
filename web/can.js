@@ -9,16 +9,19 @@ import { openDialog, closeDialog } from './dialogs.js';
 import { channelName } from './labels.js';
 import {
   CAN_ARB_BAUDS, CAN_DATA_BAUDS, CAN_DLC_LIST, CANFD_DLC_LIST,
-  BUS_STATE_META, defaultCanSubChannel, findCanDeviceType,
-  fmtBaudShort, fmtBaudLabel, fmtCanId, parseCanHexId, prepareCanData,
+  BUS_STATE_META, CAN_LOAD_COLORS,
+  defaultCanSubChannel, defaultCanGroupItem, defaultCanGroupSend, normalizeCanGroupSend,
+  findCanDeviceType, fmtBaudShort, fmtBaudLabel, fmtCanId, parseCanHexId, prepareCanData,
   incrementCanId, incrementCanDataLe, canMergeKey, canProtoLabel,
-  formatCanCsv, formatCanTxt,
+  formatCanCsv, formatCanTxt, formatCanErrorCsv,
 } from './can-common.js';
 
 const MAX_CAN_ROWS = 5000;
+const MAX_LOAD_POINTS = 120;
+const MAX_ERROR_LOG = 10000;
 const FOLD_KEY = 'edt.canComposerFolded';
 
-const canStore = new Map(); // channelId -> { rows, head, seq, sentCount, subConfigs, settingsSig }
+const canStore = new Map(); // channelId -> per-channel runtime/UI store
 const filter = { sub: '', id: '', dir: '', type: '', fmt: '', proto: '' };
 
 let mergeMode = false;
@@ -26,6 +29,7 @@ let autoScroll = true;
 let paused = false;
 let pausedSkipped = 0;
 let posting = false;
+let loadPanelOpen = false;
 let txTask = null;
 let folded = false;
 let followScroll = true;
@@ -45,6 +49,8 @@ let activeSubcfgIdx = 0;
 let calcApplyCallback = null;
 let calcSelectedArb = null;
 let calcSelectedData = null;
+let activeErrorsChannelId = null;
+let activeDetectChannelId = null;
 
 const setText = (n, t) => { if (n && n.textContent !== t) n.textContent = t; };
 
@@ -73,10 +79,22 @@ function cloneSubConfigs(ch) {
   return out;
 }
 
+function cloneGroupSend(ch) {
+  const s = (ch && ch.settings) || {};
+  const spec = findCanDeviceType(s.deviceType);
+  const supportsCanFd = spec ? spec.supportsCanFd : true;
+  const count = Number(s.channelCount || 1);
+  if (s.groupSend && typeof s.groupSend === 'object') {
+    return normalizeCanGroupSend(s.groupSend, count, supportsCanFd);
+  }
+  return defaultCanGroupSend(supportsCanFd);
+}
+
 function getStore(ch) {
   if (!ch) return null;
   let st = canStore.get(ch.id);
   const sig = JSON.stringify((ch.settings && ch.settings.channels) || []);
+  const grpSig = JSON.stringify((ch.settings && ch.settings.groupSend) || null);
   if (!st) {
     st = {
       rows: [],
@@ -85,11 +103,31 @@ function getStore(ch) {
       sentCount: 0,
       subConfigs: cloneSubConfigs(ch),
       settingsSig: sig,
+      groupSend: cloneGroupSend(ch),
+      groupSig: grpSig,
+      groupDirty: false,
+      composerTab: 'single',
+      loadHistory: [[], [], [], []],
+      errorLog: [],
+      errorSeq: 0,
+      errorBadge: 0,
+      errorStats: [
+        { count: 0, peakTec: 0, peakRec: 0 },
+        { count: 0, peakTec: 0, peakRec: 0 },
+        { count: 0, peakTec: 0, peakRec: 0 },
+        { count: 0, peakTec: 0, peakRec: 0 },
+      ],
     };
     canStore.set(ch.id, st);
-  } else if (st.settingsSig !== sig) {
-    st.subConfigs = cloneSubConfigs(ch);
-    st.settingsSig = sig;
+  } else {
+    if (st.settingsSig !== sig) {
+      st.subConfigs = cloneSubConfigs(ch);
+      st.settingsSig = sig;
+    }
+    if (st.groupSig !== grpSig && !st.groupDirty) {
+      st.groupSend = cloneGroupSend(ch);
+      st.groupSig = grpSig;
+    }
   }
   return st;
 }
@@ -214,9 +252,37 @@ function renderHeaderAndCards(ch, rt, st) {
     if (hasHw) setText(hwBadge, `${hw.model || ''} ${hw.firmwareVersion || ''}`.trim());
   }
 
-  for (const id of ['can-btn-start-all', 'can-btn-stop-all', 'can-btn-reset']) {
+  for (const id of ['can-btn-start-all', 'can-btn-stop-all', 'can-btn-reset', 'can-btn-detect']) {
     if ($(id)) $(id).disabled = !running || !!lock || posting;
   }
+
+  const capBtn = $('can-btn-capture');
+  const capActive = !!(running && canRt && canRt.capture && canRt.capture.active);
+  if (capBtn) {
+    capBtn.disabled = !running || !!lock;
+    capBtn.setAttribute('aria-pressed', String(capActive));
+    setText(capBtn, capActive ? `存盘中 (${canRt.capture.savedFrames || 0})` : '实时存盘');
+  }
+
+  const repSel = $('can-repeater');
+  const count = Number(s.channelCount || 1);
+  if (repSel) {
+    const canRepeat = running && count >= 2 && !lock && !posting;
+    repSel.disabled = !canRepeat;
+    repSel.value = (canRt && canRt.repeaterMode) || 'disabled';
+    repSel.title = count < 2 ? '当前为单通道设备，双通道及以上支持中继转发' : '双通道中继转发模式';
+  }
+
+  const badge = $('can-err-badge');
+  if (badge) {
+    const errTotal = st ? Number(st.errorBadge || 0) : 0;
+    badge.hidden = errTotal <= 0;
+    setText(badge, errTotal > 999 ? '999+' : String(errTotal));
+  }
+
+  const loadPanel = $('can-load-panel');
+  if (loadPanel) loadPanel.hidden = !loadPanelOpen;
+  if ($('can-btn-load')) $('can-btn-load').setAttribute('aria-pressed', String(loadPanelOpen));
 
   const state = (rt && rt.state) || 'stopped';
   const connBtn = $('can-btn-conn');
@@ -236,7 +302,6 @@ function renderHeaderAndCards(ch, rt, st) {
   const editBtn = $('can-btn-edit');
   if (editBtn) editBtn.disabled = state !== 'stopped' || !!lock || posting;
 
-  const count = Number(s.channelCount || 1);
   const isValidSub = (v) => v !== '' && /^\d+$/.test(v) && Number(v) < count;
   const subSel = $('can-flt-sub');
   if (subSel && subSel.dataset.count !== String(count)) {
@@ -411,7 +476,7 @@ function buildTxPayload(ch, rt) {
   const count = rawCount === '-1' ? -1 : countR.value;
   if (countErr) return { error: countErr };
 
-  const periodR = intField($('can-tx-period')?.value || '100', 1, 3600000, '发送周期');
+  const periodR = intField($('can-tx-period')?.value ?? '100', 0, 3600000, '发送周期');
   if (periodR.error) return { error: periodR.error };
 
   const lock = sendLock();
@@ -442,9 +507,239 @@ function buildTxPayload(ch, rt) {
   };
 }
 
+function syncComposerTabs(ch, rt, st) {
+  const singlePane = $('can-single-pane');
+  const grpPane = $('can-grp-pane');
+  const tabSingle = $('can-tab-single');
+  const tabGroup = $('can-tab-group');
+  const isGroup = st && st.composerTab === 'group';
+  if (tabSingle) tabSingle.checked = !isGroup;
+  if (tabGroup) tabGroup.checked = !!isGroup;
+  if (singlePane) singlePane.hidden = !!isGroup;
+  if (grpPane) grpPane.hidden = !isGroup;
+}
+
+function drawLoadChart(ch, st) {
+  const legend = $('can-load-legend');
+  const canvas = $('can-load-canvas');
+  if (!loadPanelOpen || !ch) return;
+  const count = Number((ch.settings && ch.settings.channelCount) || 1);
+  if (legend) {
+    legend.replaceChildren(...Array.from({ length: count }, (_, i) => {
+      const hist = st.loadHistory[i] || [];
+      const last = hist.length ? `${hist[hist.length - 1].pct.toFixed(1)}%` : '0.0%';
+      return el('span', { class: 'can-load-lg-item mono' },
+        el('span', { class: `can-load-dot can-load-dot-${i}`, 'aria-hidden': 'true' }),
+        `CAN${i} ${last}`);
+    }));
+  }
+  if (!canvas || typeof canvas.getContext !== 'function') return;
+  const rect = canvas.getBoundingClientRect ? canvas.getBoundingClientRect() : { width: 640, height: 118 };
+  const w = Math.max(240, Math.round(rect.width || 640));
+  const h = Math.max(80, Math.round(rect.height || 118));
+  const dpr = typeof window !== 'undefined' && window.devicePixelRatio ? Math.min(window.devicePixelRatio, 2) : 1;
+  if (canvas.width !== w * dpr || canvas.height !== h * dpr) {
+    canvas.width = w * dpr;
+    canvas.height = h * dpr;
+  }
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  ctx.save();
+  ctx.scale(dpr, dpr);
+  ctx.clearRect(0, 0, w, h);
+
+  const padL = 34;
+  const padR = 10;
+  const padT = 8;
+  const padB = 14;
+  const gw = Math.max(40, w - padL - padR);
+  const gh = Math.max(30, h - padT - padB);
+  const cs = typeof getComputedStyle === 'function' ? getComputedStyle(document.documentElement) : null;
+  const gridCol = (cs && cs.getPropertyValue('--line').trim()) || 'rgba(128,128,128,0.22)';
+  const txtCol = (cs && cs.getPropertyValue('--text-3').trim()) || '#777';
+
+  ctx.font = '10px ui-monospace, monospace';
+  ctx.fillStyle = txtCol;
+  ctx.strokeStyle = gridCol;
+  ctx.lineWidth = 1;
+  for (const pct of [0, 25, 50, 75, 100]) {
+    const y = padT + gh * (1 - pct / 100);
+    ctx.beginPath();
+    ctx.moveTo(padL, Math.round(y) + 0.5);
+    ctx.lineTo(padL + gw, Math.round(y) + 0.5);
+    ctx.stroke();
+    ctx.fillText(`${pct}%`, 2, y + 3);
+  }
+
+  for (let i = 0; i < count; i++) {
+    const hist = st.loadHistory[i] || [];
+    if (hist.length < 2) continue;
+    ctx.strokeStyle = CAN_LOAD_COLORS[i % CAN_LOAD_COLORS.length];
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    const startIdx = Math.max(0, hist.length - MAX_LOAD_POINTS);
+    const len = hist.length - startIdx;
+    for (let k = 0; k < len; k++) {
+      const pt = hist[startIdx + k];
+      const x = padL + (gw * k) / Math.max(1, MAX_LOAD_POINTS - 1);
+      const y = padT + gh * (1 - Math.max(0, Math.min(100, pt.pct)) / 100);
+      if (k === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function renderGroupSummaryAndControls(ch, rt, st) {
+  const gs = st.groupSend;
+  const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+  if ($('can-grp-mode') && activeEl !== $('can-grp-mode') && $('can-grp-mode').value !== String(gs.txMode)) $('can-grp-mode').value = String(gs.txMode);
+  if ($('can-grp-period') && activeEl !== $('can-grp-period') && $('can-grp-period').value !== String(gs.periodMs)) $('can-grp-period').value = String(gs.periodMs);
+  if ($('can-grp-repeat') && activeEl !== $('can-grp-repeat') && $('can-grp-repeat').value !== String(gs.repeatCount)) $('can-grp-repeat').value = String(gs.repeatCount);
+  const running = !!(rt && rt.state === 'running');
+  const backendTask = rt && rt.can && rt.can.txTask;
+  const taskRunning = !!(txTask || (backendTask && backendTask.running));
+  const enabledCount = gs.items.filter((x) => x.enabled).length;
+  if ($('can-grp-start')) $('can-grp-start').disabled = !running || taskRunning || !!sendLock() || enabledCount === 0;
+  if ($('can-grp-stop')) $('can-grp-stop').hidden = !taskRunning;
+  if ($('can-grp-save')) $('can-grp-save').disabled = !ch || !!sendLock();
+}
+
+function renderGroupTable(ch, st) {
+  const tbody = $('can-grp-rows');
+  if (!tbody || !ch || !st) return;
+  const gs = st.groupSend;
+  const count = Number((ch.settings && ch.settings.channelCount) || 1);
+  const spec = findCanDeviceType(ch.settings && ch.settings.deviceType);
+  const fdOk = spec ? spec.supportsCanFd : true;
+  const txModeOpts = [['0', '正常'], ['1', '单次'], ['2', '自发自收'], ['3', '单次自收']];
+  if ($('can-grp-mode') && $('can-grp-mode').children.length === 4) {
+    txModeOpts.forEach(([v, lbl], i) => {
+      if ($('can-grp-mode').children[i]) $('can-grp-mode').children[i].value = v;
+    });
+  }
+
+  const rows = gs.items.map((item, idx) => {
+    const enChk = el('input', {
+      type: 'checkbox',
+      onchange: () => { item.enabled = !!enChk.checked; st.groupDirty = true; renderGroupSummaryAndControls(ch, runtime(ch.id), st); },
+    });
+    enChk.checked = !!item.enabled;
+
+    const subSel = el('select', {
+      class: 'compact-sel mono',
+      value: String(item.channelIndex),
+      onchange: () => { item.channelIndex = Number(subSel.value || 0); st.groupDirty = true; },
+    }, ...Array.from({ length: count }, (_, i) => option(String(i), `CAN${i}`, item.channelIndex === i)));
+
+    const fmtSel = el('select', {
+      class: 'compact-sel',
+      value: item.extended ? 'ext' : 'std',
+      onchange: () => { item.extended = fmtSel.value === 'ext'; st.groupDirty = true; },
+    }, option('std', '标准帧', !item.extended), option('ext', '扩展帧', !!item.extended));
+
+    const typeSel = el('select', {
+      class: 'compact-sel',
+      value: item.remote ? 'remote' : 'data',
+      onchange: () => { item.remote = typeSel.value === 'remote'; if (item.remote) { item.canfd = false; item.brs = false; } st.groupDirty = true; renderGroupTable(ch, st); },
+    }, option('data', '数据帧', !item.remote), option('remote', '远程帧', !!item.remote));
+    if (item.canfd && typeSel.children[1]) typeSel.children[1].disabled = true;
+
+    const protoSel = el('select', {
+      class: 'compact-sel',
+      value: item.canfd ? 'canfd' : 'can',
+      onchange: () => {
+        item.canfd = protoSel.value === 'canfd';
+        if (!item.canfd) { item.brs = false; item.dlc = Math.min(item.dlc, 8); }
+        else { item.remote = false; }
+        st.groupDirty = true;
+        renderGroupTable(ch, st);
+      },
+    }, option('canfd', 'CANFD', !!item.canfd), option('can', 'CAN', !item.canfd));
+    if (!fdOk && protoSel.children[0]) protoSel.children[0].disabled = true;
+
+    const brsChk = el('input', {
+      type: 'checkbox',
+      disabled: !item.canfd,
+      onchange: () => { item.brs = !!brsChk.checked; st.groupDirty = true; },
+    });
+    brsChk.checked = !!item.brs && !!item.canfd;
+
+    const idIn = el('input', {
+      class: 'mono can-grp-id',
+      value: fmtCanId(item.id, item.extended),
+      maxlength: '10',
+      spellcheck: 'false',
+      onchange: () => {
+        const r = parseCanHexId(idIn.value, item.extended);
+        if (!r.error) { item.id = r.value; idIn.value = fmtCanId(r.value, item.extended); st.groupDirty = true; }
+      },
+    });
+
+    const dlcList = item.canfd ? CANFD_DLC_LIST : CAN_DLC_LIST;
+    const clampedDlc = dlcList.includes(item.dlc) ? item.dlc : (item.canfd ? 8 : Math.min(item.dlc, 8));
+    item.dlc = clampedDlc;
+    const dlcSel = el('select', {
+      class: 'compact-sel mono',
+      value: String(clampedDlc),
+      onchange: () => { item.dlc = Number(dlcSel.value || 0); st.groupDirty = true; },
+    }, ...dlcList.map((n) => option(String(n), `${n} B`, n === clampedDlc)));
+
+    const dataIn = el('input', {
+      class: 'mono can-grp-data',
+      value: item.remote ? '' : (item.dataHex || ''),
+      disabled: !!item.remote,
+      spellcheck: 'false',
+      onchange: () => { item.dataHex = dataIn.value; st.groupDirty = true; },
+    });
+
+    const delayIn = el('input', {
+      type: 'number',
+      min: '0',
+      max: '60000',
+      value: String(item.delayMs ?? 100),
+      class: 'mono can-grp-delay',
+      onchange: () => {
+        const v = Number(delayIn.value);
+        if (Number.isInteger(v) && v >= 0 && v <= 60000) { item.delayMs = v; st.groupDirty = true; }
+      },
+    });
+
+    const delBtn = el('button', {
+      type: 'button',
+      class: 'small btn-plain',
+      text: '删',
+      onclick: () => { gs.items.splice(idx, 1); st.groupDirty = true; renderGroupTable(ch, st); renderGroupSummaryAndControls(ch, runtime(ch.id), st); },
+    });
+
+    return el('tr', {},
+      el('td', {}, enChk),
+      el('td', {}, subSel),
+      el('td', {}, fmtSel),
+      el('td', {}, typeSel),
+      el('td', {}, protoSel),
+      el('td', {}, brsChk),
+      el('td', {}, idIn),
+      el('td', {}, dlcSel),
+      el('td', {}, dataIn),
+      el('td', {}, delayIn),
+      el('td', {}, delBtn));
+  });
+  tbody.replaceChildren(...rows);
+}
+
 function renderComposer(ch, rt, st) {
+  syncComposerTabs(ch, rt, st);
   syncTxFormConstraints();
-  setText($('can-tx-sent-stat'), `已发送 ${st.sentCount} 帧`);
+  const backendTask = rt && rt.can && rt.can.txTask;
+  const backendRunning = !!(backendTask && backendTask.running);
+  const taskBusy = !!(txTask || backendRunning);
+  const sentDisplay = backendRunning && backendTask.mode === 'single'
+    ? (st.sentCount + Number(backendTask.sentFrames || 0))
+    : st.sentCount;
+  setText($('can-tx-sent-stat'), `已发送 ${sentDisplay} 帧`);
+
   const built = buildTxPayload(ch, rt);
   const preview = $('can-tx-preview');
   const reasonEl = $('can-tx-reason');
@@ -469,10 +764,11 @@ function renderComposer(ch, rt, st) {
       reasonEl.hidden = !built.reason;
       setText(reasonEl, built.reason ? `⊘ ${built.reason}` : '');
     }
-    if (sendBtn) sendBtn.setAttribute('aria-disabled', String(!!built.reason || !!txTask));
+    if (sendBtn) sendBtn.setAttribute('aria-disabled', String(!!built.reason || taskBusy));
   }
-  if (sendBtn) sendBtn.disabled = !!txTask;
-  if (stopBtn) stopBtn.hidden = !txTask;
+  if (sendBtn) sendBtn.disabled = taskBusy;
+  if (stopBtn) stopBtn.hidden = !taskBusy;
+  renderGroupSummaryAndControls(ch, rt, st);
 }
 
 const render = onFrame(() => {
@@ -490,7 +786,11 @@ const render = onFrame(() => {
   const rt = runtime(ch.id);
   const st = getStore(ch);
   renderHeaderAndCards(ch, rt, st);
+  drawLoadChart(ch, st);
   renderTable(ch, st);
+  if (renderedChannelId !== ch.id || !$('can-grp-rows')?.children.length) {
+    renderGroupTable(ch, st);
+  }
   renderComposer(ch, rt, st);
 });
 
@@ -519,26 +819,58 @@ async function controlSubChannel(channelId, action, channelIndex) {
   }
 }
 
-// ---- Single / Cyclic / Increment CAN Frame Sender ----
-export function stopCanTx(reasonText = '') {
-  if (!txTask) return;
-  const t = txTask;
-  txTask = null;
-  t.cancelled = true;
-  if (t.wake) { t.wake(); t.wake = null; }
-  clearTimeout(t.timer);
-  if (reasonText) setText($('can-tx-result'), reasonText);
+// ---- Single / Cyclic / Backend 0ms CAN Frame Sender ----
+export async function stopCanTx(reasonText = '') {
+  if (txTask) {
+    const t = txTask;
+    txTask = null;
+    t.cancelled = true;
+    if (t.wake) { t.wake(); t.wake = null; }
+    clearTimeout(t.timer);
+  }
+  const ch = channelById(S.selectedChannelId);
+  const rt = ch && runtime(ch.id);
+  if (ch && rt && rt.state === 'running' && rt.can && rt.can.txTask && rt.can.txTask.running) {
+    try {
+      await api('POST', `/channels/${seg(ch.id)}/can/tx-task/stop`, {});
+    } catch { /* ignore stop errors */ }
+  }
+  if (reasonText) {
+    setText($('can-tx-result'), reasonText);
+    setText($('can-grp-status'), reasonText);
+  }
   render();
 }
 
 async function sendCanOnceOrLoop() {
-  if (txTask) return;
   const ch = channelById(S.selectedChannelId);
   const rt = ch && runtime(ch.id);
   const st = getStore(ch);
+  if (txTask || (rt && rt.can && rt.can.txTask && rt.can.txTask.running)) return;
   const built = buildTxPayload(ch, rt);
   if (built.error) { setText($('can-tx-result'), `✕ ${built.error}`); return; }
   if (built.reason) { setText($('can-tx-result'), `⊘ ${built.reason}`); return; }
+
+  // Multi-frame cyclic or 0 ms full-speed runs in native C++ CanTxScheduler
+  if (built.count !== 1 || built.periodMs === 0) {
+    setText($('can-tx-result'), built.periodMs === 0 ? '正在启动后端全速发送…' : '正在启动周期发送…');
+    try {
+      const { data } = await api('POST', `/channels/${seg(ch.id)}/can/tx-task/start`, {
+        mode: 'single',
+        periodMs: built.periodMs,
+        repeatCount: built.count,
+        idIncrement: built.incId,
+        dataIncrement: built.incData,
+        frame: built.payload,
+      });
+      if (rt) rt.can = { ...(rt.can || {}), txTask: data.txTask };
+      setText($('can-tx-result'), built.periodMs === 0 ? '后端全速发送任务已启动' : '后端周期发送任务已启动');
+      render();
+    } catch (e) {
+      setText($('can-tx-result'), `✕ 启动失败：${errorText(e)}`);
+    }
+    return;
+  }
 
   const task = {
     channelId: ch.id,
@@ -549,63 +881,466 @@ async function sendCanOnceOrLoop() {
     wake: null,
   };
   txTask = task;
-  const targetCount = built.count;
-  let sentHere = 0;
-  let curPayload = { ...built.payload };
+  const curPayload = { ...built.payload };
   let curBytes = new Uint8Array(built.bytes);
-  const incId = built.incId;
-  const incData = built.incData;
-  const periodMs = built.periodMs;
 
-  setText($('can-tx-result'), targetCount === 1 ? '正在发送…' : '正在周期发送…');
+  setText($('can-tx-result'), '正在发送…');
   render();
 
-  const stillValid = () => {
-    if (task.cancelled || txTask !== task) return false;
-    if (S.projectEpoch !== task.epoch || S.instanceId !== task.instanceId) return false;
-    if (S.selectedChannelId !== task.channelId || sendLock()) return false;
-    const curRt = runtime(task.channelId);
-    if (!curRt || curRt.state !== 'running') return false;
-    return true;
-  };
-
   try {
-    while (stillValid() && (targetCount === -1 || sentHere < targetCount)) {
-      const { data } = await api('POST', `/channels/${seg(task.channelId)}/can/send`, curPayload);
-      const op = await trackOp(data.operation);
-      if (!stillValid()) break;
+    const { data } = await api('POST', `/channels/${seg(task.channelId)}/can/send`, curPayload);
+    const op = await trackOp(data.operation);
+    if (!task.cancelled && txTask === task && S.projectEpoch === task.epoch && S.instanceId === task.instanceId) {
       if (!op || op.state !== 'succeeded') {
         setText($('can-tx-result'), `✕ 发送失败：${(op && op.error && op.error.message) || '操作未完成'}`);
-        break;
+      } else {
+        st.sentCount++;
+        setText($('can-tx-sent-stat'), `已发送 ${st.sentCount} 帧`);
+        setText($('can-tx-result'), `✓ 已发送 ${fmtCanId(curPayload.id, curPayload.extended)}`);
+        if (built.incId) {
+          curPayload.id = incrementCanId(curPayload.id, curPayload.extended);
+          if ($('can-tx-id')) $('can-tx-id').value = fmtCanId(curPayload.id, curPayload.extended);
+        }
+        if (built.incData && !curPayload.remote && curBytes.length > 0) {
+          curBytes = incrementCanDataLe(curBytes);
+          curPayload.dataHex = toHex(curBytes);
+          if ($('can-tx-data')) $('can-tx-data').value = curPayload.dataHex;
+        }
       }
-      sentHere++;
-      st.sentCount++;
-      setText($('can-tx-sent-stat'), `已发送 ${st.sentCount} 帧`);
-      setText($('can-tx-result'), targetCount === 1
-        ? `✓ 已发送 ${fmtCanId(curPayload.id, curPayload.extended)}`
-        : `已发送 ${sentHere}${targetCount > 0 ? ` / ${targetCount}` : ''} 帧`);
-
-      if (incId) {
-        curPayload.id = incrementCanId(curPayload.id, curPayload.extended);
-        if ($('can-tx-id')) $('can-tx-id').value = fmtCanId(curPayload.id, curPayload.extended);
-      }
-      if (incData && !curPayload.remote && curBytes.length > 0) {
-        curBytes = incrementCanDataLe(curBytes);
-        curPayload.dataHex = toHex(curBytes);
-        if ($('can-tx-data')) $('can-tx-data').value = curPayload.dataHex;
-      }
-
-      if (targetCount > 0 && sentHere >= targetCount) break;
-      await new Promise((resolve) => {
-        task.wake = resolve;
-        task.timer = setTimeout(() => { task.wake = null; resolve(); }, periodMs);
-      });
     }
   } catch (e) {
     if (!task.cancelled) setText($('can-tx-result'), `✕ 发送失败：${errorText(e)}`);
   } finally {
     if (txTask === task) txTask = null;
     render();
+  }
+}
+
+// ---- Group Send Actions ----
+function readGroupHeaderFromDom(st) {
+  if (!st) return;
+  const gs = st.groupSend;
+  const modeVal = Number($('can-grp-mode')?.value ?? gs.txMode);
+  if (Number.isInteger(modeVal) && modeVal >= 0 && modeVal <= 3) gs.txMode = modeVal;
+  const perR = intField($('can-grp-period')?.value ?? '1000', 0, 3600000, '轮周期');
+  if (!perR.error) gs.periodMs = perR.value;
+  const rawRep = String($('can-grp-repeat')?.value ?? '1').trim();
+  if (rawRep === '-1') gs.repeatCount = -1;
+  else {
+    const repR = intField(rawRep, 1, 10000000, '发送轮次');
+    if (!repR.error) gs.repeatCount = repR.value;
+  }
+  st.groupDirty = true;
+}
+
+async function startGroupSend() {
+  const ch = channelById(S.selectedChannelId);
+  const rt = ch && runtime(ch.id);
+  const st = getStore(ch);
+  if (!ch || !st) return;
+  readGroupHeaderFromDom(st);
+  const gs = st.groupSend;
+  const perR = intField($('can-grp-period')?.value ?? '1000', 0, 3600000, '轮周期');
+  if (perR.error) { setText($('can-grp-status'), `✕ ${perR.error}`); return; }
+  const rawRep = String($('can-grp-repeat')?.value ?? '1').trim();
+  let repeatCount = 1;
+  if (rawRep === '-1') repeatCount = -1;
+  else {
+    const repR = intField(rawRep, 1, 10000000, '发送轮次');
+    if (repR.error || repR.value === 0) { setText($('can-grp-status'), `✕ ${repR.error || '轮次须为 -1 或 >=1'}`); return; }
+    repeatCount = repR.value;
+  }
+  const txModeKey = ['normal', 'singleShot', 'selfTest', 'singleSelfTest'][gs.txMode] || 'normal';
+  const itemsPayload = [];
+  for (let i = 0; i < gs.items.length; i++) {
+    const it = gs.items[i];
+    const prep = prepareCanData(it.dataHex || '', it.dlc, it.remote);
+    if (prep.error) {
+      setText($('can-grp-status'), `✕ 第 ${i + 1} 行数据错误：${prep.error}`);
+      return;
+    }
+    itemsPayload.push({
+      enabled: !!it.enabled,
+      channelIndex: Number(it.channelIndex || 0),
+      id: Number(it.id || 0),
+      extended: !!it.extended,
+      remote: !!it.remote,
+      canfd: !!it.canfd,
+      brs: !!it.brs,
+      txMode: txModeKey,
+      dlc: Number(it.dlc || 0),
+      dataHex: prep.hex,
+      delayMs: Number(it.delayMs || 0),
+    });
+  }
+  if (!itemsPayload.some((x) => x.enabled)) {
+    setText($('can-grp-status'), '✕ 请至少勾选 1 条待发送帧');
+    return;
+  }
+  try {
+    const { data } = await api('POST', `/channels/${seg(ch.id)}/can/tx-task/start`, {
+      mode: 'group',
+      periodMs: perR.value,
+      repeatCount,
+      idIncrement: !!$('can-grp-inc-id')?.checked,
+      dataIncrement: !!$('can-grp-inc-data')?.checked,
+      items: itemsPayload,
+    });
+    if (rt) rt.can = { ...(rt.can || {}), txTask: data.txTask };
+    setText($('can-grp-status'), '分组发送调度已在后端启动');
+    render();
+  } catch (e) {
+    setText($('can-grp-status'), `✕ 启动分组发送失败：${errorText(e)}`);
+  }
+}
+
+async function saveGroupToProject() {
+  const ch = channelById(S.selectedChannelId);
+  const rt = ch && runtime(ch.id);
+  const st = getStore(ch);
+  if (!ch || !st) return;
+  readGroupHeaderFromDom(st);
+  if (rt && rt.state !== 'stopped') {
+    toast('请先断开设备再写入工程设置（运行中可点击“导出”保存 JSON）');
+    setText($('can-grp-status'), '提示：连接运行中不支持修改工程配置，请先关闭设备后再点“保存工程”，或直接导出 JSON。');
+    return;
+  }
+  const spec = findCanDeviceType(ch.settings && ch.settings.deviceType);
+  const normalized = normalizeCanGroupSend(st.groupSend, ch.settings.channelCount || 1, spec ? spec.supportsCanFd : true);
+  try {
+    await api('PUT', `/channels/${seg(ch.id)}`, {
+      displayName: ch.displayName,
+      type: ch.type,
+      settings: { ...ch.settings, groupSend: normalized },
+      expectedRevision: S.projectRevision,
+    });
+    st.groupDirty = false;
+    setText($('can-grp-status'), `✓ 已保存 ${normalized.items.length} 条分组项到当前工程`);
+    toast('分组发送列表已保存到工程');
+  } catch (e) {
+    setText($('can-grp-status'), `✕ 保存工程失败：${errorText(e)}`);
+  }
+}
+
+function exportGroupJson() {
+  const ch = channelById(S.selectedChannelId);
+  const st = getStore(ch);
+  if (!ch || !st) return;
+  readGroupHeaderFromDom(st);
+  const spec = findCanDeviceType(ch.settings && ch.settings.deviceType);
+  const normalized = normalizeCanGroupSend(st.groupSend, ch.settings.channelCount || 1, spec ? spec.supportsCanFd : true);
+  const json = `${JSON.stringify({ schema: 'edt.canGroupSend.v1', groupSend: normalized }, null, 2)}\n`;
+  downloadTextFile(`${channelName(ch).replace(/[^\w\u4e00-\u9fa5-]+/g, '_')}_can_group.json`, json);
+  setText($('can-grp-status'), '✓ 已导出分组发送配置 JSON');
+}
+
+async function handleGroupImportFile(file) {
+  const ch = channelById(S.selectedChannelId);
+  const st = getStore(ch);
+  if (!ch || !st || !file) return;
+  try {
+    const text = file.arrayBuffer
+      ? new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer())
+      : await file.text();
+    const parsed = JSON.parse(text);
+    const raw = (parsed && typeof parsed === 'object' && parsed.groupSend) ? parsed.groupSend : parsed;
+    if (!raw || typeof raw !== 'object' || !Array.isArray(raw.items)) {
+      throw new Error('JSON 须包含 groupSend.items 或 items 数组');
+    }
+    const spec = findCanDeviceType(ch.settings && ch.settings.deviceType);
+    st.groupSend = normalizeCanGroupSend(raw, ch.settings.channelCount || 1, spec ? spec.supportsCanFd : true);
+    st.groupDirty = true;
+    renderGroupTable(ch, st);
+    renderGroupSummaryAndControls(ch, runtime(ch.id), st);
+    setText($('can-grp-status'), `✓ 已导入 ${st.groupSend.items.length} 条分组项`);
+    toast(`已导入 ${st.groupSend.items.length} 条分组发送项`);
+  } catch (e) {
+    setText($('can-grp-status'), `✕ 导入失败：${e.message || e}`);
+  }
+}
+
+// ---- Real-Time Disk Capture Dialog ----
+function openCaptureDialog() {
+  const ch = channelById(S.selectedChannelId);
+  const rt = ch && runtime(ch.id);
+  const cap = rt && rt.can && rt.can.capture;
+  const active = !!(rt && rt.state === 'running' && cap && cap.active);
+  if ($('can-cap-err')) $('can-cap-err').hidden = true;
+  if ($('can-cap-live-box')) $('can-cap-live-box').hidden = !active;
+  if (active && $('can-cap-live-info')) {
+    setText($('can-cap-live-info'), `${cap.path || ''} · 已写 ${cap.savedFrames || 0} 帧 (${cap.savedBytes || 0} B)`);
+  }
+  if ($('can-cap-start')) $('can-cap-start').disabled = active || !(rt && rt.state === 'running');
+  if ($('can-cap-stop')) $('can-cap-stop').hidden = !active;
+  openDialog($('dlg-can-capture'));
+}
+
+async function startCaptureSubmit(e) {
+  e.preventDefault();
+  const ch = channelById(S.selectedChannelId);
+  const errBox = $('can-cap-err');
+  if (errBox) errBox.hidden = true;
+  if (!ch) return;
+  const fmt = $('can-cap-fmt')?.value === 'txt' ? 'txt' : 'csv';
+  const splitR = intField($('can-cap-split')?.value ?? '0', 0, 1024, '分卷大小');
+  if (splitR.error) {
+    if (errBox) { errBox.textContent = `✕ ${splitR.error}`; errBox.hidden = false; }
+    return;
+  }
+  if ($('can-cap-start')) $('can-cap-start').disabled = true;
+  try {
+    const { data } = await api('POST', `/channels/${seg(ch.id)}/can/capture/start`, {
+      format: fmt,
+      maxFileSizeMb: splitR.value,
+    });
+    if (data && data.cancelled) {
+      toast('已取消选择保存文件');
+    } else {
+      const rt = runtime(ch.id);
+      if (rt) rt.can = { ...(rt.can || {}), capture: data.capture };
+      closeDialog($('dlg-can-capture'));
+      toast('已开始实时流式存盘');
+      render();
+    }
+  } catch (err) {
+    if (errBox) { errBox.textContent = `✕ ${errorText(err)}`; errBox.hidden = false; }
+  } finally {
+    if ($('can-cap-start')) $('can-cap-start').disabled = false;
+  }
+}
+
+async function stopCaptureAction() {
+  const ch = channelById(S.selectedChannelId);
+  if (!ch) return;
+  try {
+    const { data } = await api('POST', `/channels/${seg(ch.id)}/can/capture/stop`, {});
+    const rt = runtime(ch.id);
+    if (rt) rt.can = { ...(rt.can || {}), capture: data.capture };
+    toast(`已停止实时存盘（共写入 ${(data.capture && data.capture.savedFrames) || 0} 帧）`);
+    closeDialog($('dlg-can-capture'));
+    render();
+  } catch (err) {
+    const errBox = $('can-cap-err');
+    if (errBox) { errBox.textContent = `✕ ${errorText(err)}`; errBox.hidden = false; }
+  }
+}
+
+// ---- Bus Error Statistics & 10,000-row Log Dialog ----
+function renderErrorsDialog() {
+  const dlg = $('dlg-can-errors');
+  if (!dlg || !dlg.open) return;
+  const ch = channelById(activeErrorsChannelId);
+  if (!ch || ch.type !== 'canFd') return;
+  const rt = runtime(ch.id);
+  const st = getStore(ch);
+  const count = Number((ch.settings && ch.settings.channelCount) || 1);
+  const canRt = (rt && rt.can) || null;
+  const subs = (canRt && Array.isArray(canRt.subChannels)) ? canRt.subChannels : [];
+
+  const cards = [];
+  let alarmMsgs = [];
+  for (let i = 0; i < count; i++) {
+    const live = subs[i] || { open: false, busState: 'normal', txErrorCount: 0, rxErrorCount: 0 };
+    const meta = BUS_STATE_META[live.busState || 'normal'] || BUS_STATE_META.normal;
+    const est = st.errorStats[i] || { count: 0, peakTec: 0, peakRec: 0 };
+    if (rt && rt.state === 'running' && live.busState && live.busState !== 'normal') {
+      alarmMsgs.push(`CAN${i} 处于「${meta[0]}」`);
+    }
+    cards.push(el('div', { class: 'can-err-card' },
+      el('div', { class: 'can-err-card-top' },
+        el('b', { class: 'mono', text: `CAN${i}` }),
+        el('span', { class: `can-bus-badge ${meta[1]}`, text: meta[0] })),
+      el('span', { class: 'hint mono', text: `TEC ${live.txErrorCount || 0} (峰值 ${est.peakTec}) · REC ${live.rxErrorCount || 0} (峰值 ${est.peakRec})` }),
+      el('span', { class: 'hint mono', text: `异常变化累计 ${est.count} 次` })));
+  }
+  $('can-err-cards')?.replaceChildren(...cards);
+
+  const alarmBox = $('can-err-alarm');
+  if (alarmBox) {
+    alarmBox.hidden = alarmMsgs.length === 0;
+    if (alarmMsgs.length) setText($('can-err-alarm-msg'), `⚠ 总线告警：${alarmMsgs.join('，')}。请检查 CANH/CANL 接线、终端电阻或对端波特率。`);
+  }
+  const drvNote = $('can-err-drv-note');
+  if (drvNote) {
+    const isZlg = ch.settings && ch.settings.driverMode === 'zlgcan';
+    drvNote.hidden = !isZlg;
+    if (isZlg) setText(drvNote, '注：当前为 zlgcan.dll 模式，厂商 DLL 统一上报总线异常并固定返回 TEC 0 / REC 0；切换为原生串口协议模式可读取精确 TEC / REC。');
+  }
+
+  const fltSel = $('can-err-flt-sub');
+  if (fltSel && fltSel.dataset.count !== String(count)) {
+    fltSel.replaceChildren(option('', '全部'), ...Array.from({ length: count }, (_, i) => option(String(i), `CAN${i}`)));
+    fltSel.dataset.count = String(count);
+  }
+  const subFilter = fltSel ? fltSel.value : '';
+  const visible = st.errorLog.filter((r) => subFilter === '' || String(r.subChannel) === subFilter);
+  setText($('can-err-count'), `显示 ${visible.length} / ${st.errorLog.length} 条记录`);
+
+  const tbody = $('can-err-rows');
+  if (tbody) {
+    tbody.replaceChildren(...visible.slice(-500).reverse().map((r) => {
+      const meta = BUS_STATE_META[r.busState] || BUS_STATE_META.normal;
+      return el('tr', {},
+        el('td', { class: 'mono', text: String(r.seq) }),
+        el('td', { class: 'mono', text: r.timeText }),
+        el('td', { class: 'mono', text: `CAN${r.subChannel}` }),
+        el('td', {}, el('span', { class: `can-bus-badge ${meta[1]}`, text: meta[0] })),
+        el('td', { class: 'mono', text: String(r.txErrorCount) }),
+        el('td', { class: 'mono', text: String(r.rxErrorCount) }),
+        el('td', { text: r.detail }));
+    }));
+  }
+}
+
+function openErrorsDialog() {
+  const ch = channelById(S.selectedChannelId);
+  if (!ch || ch.type !== 'canFd') return;
+  activeErrorsChannelId = ch.id;
+  const st = getStore(ch);
+  if (st) st.errorBadge = 0;
+  openDialog($('dlg-can-errors'));
+  renderErrorsDialog();
+  render();
+}
+
+// ---- Baudrate Auto-Detection Wizard ----
+function syncDetectForm() {
+  const full = $('can-det-mode')?.value === 'full';
+  if ($('can-det-full-box')) $('can-det-full-box').hidden = !full;
+}
+
+function renderDetectState(ev) {
+  const dlg = $('dlg-can-detect');
+  if (!dlg || !dlg.open) return;
+  const ch = channelById(activeDetectChannelId);
+  if (!ch) return;
+  const rt = runtime(ch.id);
+  const det = ev || (rt && rt.can && rt.can.detect) || null;
+  const running = !!(det && det.running);
+  if ($('can-det-start')) $('can-det-start').disabled = running || !(rt && rt.state === 'running');
+  if ($('can-det-stop')) $('can-det-stop').hidden = !running;
+  const prog = $('can-det-prog');
+  if (prog) {
+    const total = Number((det && det.totalSteps) || 0);
+    const cur = Number((det && det.currentIndex) || 0);
+    prog.max = Math.max(1, total);
+    prog.value = running ? cur : (det && det.done ? Math.max(1, total) : 0);
+  }
+  const statusEl = $('can-det-status');
+  if (statusEl && det) {
+    if (det.error) setText(statusEl, `✕ 识别出错：${det.error}`);
+    else if (det.running) setText(statusEl, `正在探测 [${det.phase === 'data' ? '数据域' : '仲裁域'}] ${det.currentIndex}/${det.totalSteps}：${det.currentLabel || ''}`);
+    else if (det.cancelled) setText(statusEl, '已停止波特率识别，原通道参数已恢复');
+    else if (det.done) setText(statusEl, det.matched ? `✓ 识别成功（共 ${det.matches.length} 组匹配），可点击下方“一键应用”` : '识别完成：未检测到有效 CAN 报文，请确认对方节点正在连续发送');
+  }
+  const tbody = $('can-det-results');
+  if (tbody && det && Array.isArray(det.matches)) {
+    tbody.replaceChildren(...det.matches.map((m) => el('tr', {},
+      el('td', { class: 'mono', text: m.label || '' }),
+      el('td', { class: 'mono', text: m.protocol === 'canfd' ? 'CANFD' : 'CAN' }),
+      el('td', { class: 'mono', text: m.customBaud && m.arbTiming ? `${Math.round(m.arbBaud)} (BRP ${m.arbTiming.brp})` : fmtBaudLabel(m.arbBaud) }),
+      el('td', { class: 'mono', text: m.protocol === 'canfd' ? (m.customBaud && m.dataTiming ? `${Math.round(m.dataBaud)} (BRP ${m.dataTiming.brp})` : fmtBaudLabel(m.dataBaud)) : '—' }),
+      el('td', {}, el('button', {
+        type: 'button',
+        class: 'small btn-green',
+        text: '一键应用',
+        onclick: async () => {
+          const st = getStore(ch);
+          const subIdx = Number($('can-det-sub')?.value || 0);
+          const base = (st && st.subConfigs[subIdx]) || defaultCanSubChannel(true);
+          try {
+            const { data } = await api('POST', `/channels/${seg(ch.id)}/can/subchannel`, {
+              ...base,
+              channelIndex: subIdx,
+              enabled: true,
+              protocol: m.protocol === 'canfd' ? 'canfd' : 'can',
+              arbBaud: Number(m.arbBaud || 500000),
+              dataBaud: Number(m.dataBaud || 2000000),
+              customBaud: !!m.customBaud,
+              arbTiming: m.arbTiming || base.arbTiming,
+              dataTiming: m.dataTiming || base.dataTiming,
+              saveToFlash: false,
+            });
+            const op = await trackOp(data.operation);
+            if (op && op.state === 'succeeded') {
+              if (st && st.subConfigs[subIdx]) {
+                Object.assign(st.subConfigs[subIdx], {
+                  enabled: true,
+                  protocol: m.protocol === 'canfd' ? 'canfd' : 'can',
+                  arbBaud: Number(m.arbBaud || 500000),
+                  dataBaud: Number(m.dataBaud || 2000000),
+                  customBaud: !!m.customBaud,
+                  ...(m.arbTiming ? { arbTiming: m.arbTiming } : {}),
+                  ...(m.dataTiming ? { dataTiming: m.dataTiming } : {}),
+                });
+              }
+              closeDialog($('dlg-can-detect'));
+              render();
+              toast(`CAN${subIdx} 已应用识别到的波特率 ${m.label || ''}`);
+            } else {
+              toast(`✕ 应用失败：${(op && op.error && op.error.message) || '未知错误'}`);
+            }
+          } catch (err) {
+            toast(`✕ 应用失败：${errorText(err)}`);
+          }
+        },
+      })))));
+  }
+}
+
+function openDetectDialog() {
+  const ch = channelById(S.selectedChannelId);
+  if (!ch || ch.type !== 'canFd') return;
+  activeDetectChannelId = ch.id;
+  const count = Number((ch.settings && ch.settings.channelCount) || 1);
+  const subSel = $('can-det-sub');
+  if (subSel) {
+    subSel.replaceChildren(...Array.from({ length: count }, (_, i) => option(String(i), `CAN${i}`)));
+    subSel.value = '0';
+  }
+  const spec = findCanDeviceType(ch.settings && ch.settings.deviceType);
+  const fdSel = $('can-det-fd');
+  if (fdSel && spec && !spec.supportsCanFd) fdSel.value = 'can';
+  if ($('can-det-err')) $('can-det-err').hidden = true;
+  syncDetectForm();
+  openDialog($('dlg-can-detect'));
+  renderDetectState(null);
+}
+
+async function startDetectSubmit(e) {
+  e.preventDefault();
+  const ch = channelById(activeDetectChannelId);
+  const errBox = $('can-det-err');
+  if (errBox) errBox.hidden = true;
+  if (!ch) return;
+  const subChannel = Number($('can-det-sub')?.value || 0);
+  const mode = $('can-det-mode')?.value === 'full' ? 'full' : 'quick';
+  const detectCanFd = $('can-det-fd')?.value === 'canfd';
+  const dwellR = intField($('can-det-dwell')?.value ?? '350', 100, 2000, '侦听时长');
+  if (dwellR.error) { if (errBox) { errBox.textContent = `✕ ${dwellR.error}`; errBox.hidden = false; } return; }
+  const body = { subChannel, mode, detectCanFd, dwellMs: dwellR.value };
+  if (mode === 'full') {
+    const bMin = intField($('can-det-brp-min')?.value ?? '1', 1, 1024, '起始 BRP');
+    const bMax = intField($('can-det-brp-max')?.value ?? '64', 1, 1024, '结束 BRP');
+    const sjwR = intField($('can-det-sjw')?.value ?? '1', 1, 4, 'SJW');
+    const sp = Number($('can-det-sp')?.value ?? 75);
+    for (const r of [bMin, bMax, sjwR]) {
+      if (r.error) { if (errBox) { errBox.textContent = `✕ ${r.error}`; errBox.hidden = false; } return; }
+    }
+    if (bMin.value > bMax.value) { if (errBox) { errBox.textContent = '✕ 起始 BRP 不能大于结束 BRP'; errBox.hidden = false; } return; }
+    if (!Number.isFinite(sp) || sp < 50 || sp > 90) { if (errBox) { errBox.textContent = '✕ 采样点应在 50% 到 90% 之间'; errBox.hidden = false; } return; }
+    body.brpMin = bMin.value;
+    body.brpMax = bMax.value;
+    body.samplePointPct = sp;
+    body.sjw = sjwR.value;
+  }
+  try {
+    const { data } = await api('POST', `/channels/${seg(ch.id)}/can/detect-baud/start`, body);
+    const rt = runtime(ch.id);
+    if (rt) rt.can = { ...(rt.can || {}), detect: data.detect };
+    renderDetectState(data.detect);
+  } catch (err) {
+    if (errBox) { errBox.textContent = `✕ ${errorText(err)}`; errBox.hidden = false; }
   }
 }
 
@@ -1124,6 +1859,37 @@ export function initCan() {
   });
   $('can-btn-filters')?.addEventListener('click', openFiltersDialog);
   $('can-btn-calc')?.addEventListener('click', () => openCanCalculator({}));
+  $('can-btn-detect')?.addEventListener('click', openDetectDialog);
+  $('can-btn-load')?.addEventListener('click', () => {
+    loadPanelOpen = !loadPanelOpen;
+    render();
+  });
+  $('can-load-clear')?.addEventListener('click', () => {
+    const st = getStore(channelById(S.selectedChannelId));
+    if (st) { st.loadHistory = [[], [], [], []]; render(); }
+  });
+  $('can-btn-errors')?.addEventListener('click', openErrorsDialog);
+  $('can-btn-capture')?.addEventListener('click', openCaptureDialog);
+  $('can-repeater')?.addEventListener('change', async (e) => {
+    const ch = channelById(S.selectedChannelId);
+    const rt = ch && runtime(ch.id);
+    if (!ch || !rt || rt.state !== 'running') return;
+    const mode = e.target.value || 'disabled';
+    try {
+      const { data } = await api('POST', `/channels/${seg(ch.id)}/can/repeater`, { mode });
+      const op = await trackOp(data.operation);
+      if (op && op.state === 'succeeded') {
+        if (rt.can) rt.can.repeaterMode = mode;
+        toast(`中继模式已切换为：${e.target.selectedOptions?.[0]?.textContent || mode}`);
+      } else {
+        toast(`✕ 中继设置失败：${(op && op.error && op.error.message) || '未知错误'}`);
+      }
+    } catch (err) {
+      toast(`✕ 中继设置失败：${errorText(err)}`);
+    } finally {
+      render();
+    }
+  });
 
   // 6 frame table filters & controls
   const bindFilter = (id, key) => {
@@ -1181,11 +1947,20 @@ export function initCan() {
     followScroll = list.scrollHeight - list.scrollTop - list.clientHeight < 24;
   });
 
-  // Bottom composer controls
+  // Bottom composer controls (Single + Group)
   $('can-btn-fold')?.addEventListener('click', () => toggleFold(!folded, true));
+  $('can-tab-single')?.addEventListener('change', () => {
+    const st = getStore(channelById(S.selectedChannelId));
+    if (st) { st.composerTab = 'single'; render(); }
+  });
+  $('can-tab-group')?.addEventListener('change', () => {
+    const ch = channelById(S.selectedChannelId);
+    const st = getStore(ch);
+    if (ch && st) { st.composerTab = 'group'; renderGroupTable(ch, st); render(); }
+  });
   $('can-tx-reset-cnt')?.addEventListener('click', () => {
     const st = getStore(channelById(S.selectedChannelId));
-    if (st) { st.sentCount = 0; render(); }
+    if (st) { st.sentCount = 0; st.lastTaskSent = 0; render(); }
   });
   for (const id of ['can-tx-sub', 'can-tx-mode', 'can-tx-proto', 'can-tx-brs', 'can-tx-fmt', 'can-tx-type', 'can-tx-dlc', 'can-tx-id', 'can-tx-data', 'can-tx-count', 'can-tx-period', 'can-tx-inc-id', 'can-tx-inc-data']) {
     $(id)?.addEventListener('input', () => render());
@@ -1193,6 +1968,64 @@ export function initCan() {
   }
   $('can-tx-send')?.addEventListener('click', sendCanOnceOrLoop);
   $('can-tx-stop')?.addEventListener('click', () => stopCanTx('已停止周期发送'));
+
+  // Group send controls
+  $('can-grp-add')?.addEventListener('click', () => {
+    const ch = channelById(S.selectedChannelId);
+    const st = getStore(ch);
+    if (!ch || !st) return;
+    if (st.groupSend.items.length >= 200) { toast('分组条目最多 200 条'); return; }
+    const spec = findCanDeviceType(ch.settings && ch.settings.deviceType);
+    const item = defaultCanGroupItem(0, spec ? spec.supportsCanFd : true);
+    item.id = (0x100 + st.groupSend.items.length) & 0x7FF;
+    st.groupSend.items.push(item);
+    st.groupDirty = true;
+    renderGroupTable(ch, st);
+    render();
+  });
+  $('can-grp-all')?.addEventListener('click', () => {
+    const ch = channelById(S.selectedChannelId);
+    const st = getStore(ch);
+    if (!ch || !st) return;
+    for (const it of st.groupSend.items) it.enabled = true;
+    st.groupDirty = true;
+    renderGroupTable(ch, st);
+    render();
+  });
+  $('can-grp-none')?.addEventListener('click', () => {
+    const ch = channelById(S.selectedChannelId);
+    const st = getStore(ch);
+    if (!ch || !st) return;
+    for (const it of st.groupSend.items) it.enabled = false;
+    st.groupDirty = true;
+    renderGroupTable(ch, st);
+    render();
+  });
+  $('can-grp-clear')?.addEventListener('click', () => {
+    const ch = channelById(S.selectedChannelId);
+    const st = getStore(ch);
+    if (!ch || !st) return;
+    st.groupSend.items = [];
+    st.groupDirty = true;
+    renderGroupTable(ch, st);
+    render();
+  });
+  for (const id of ['can-grp-mode', 'can-grp-period', 'can-grp-repeat']) {
+    $(id)?.addEventListener('change', () => {
+      const st = getStore(channelById(S.selectedChannelId));
+      if (st) readGroupHeaderFromDom(st);
+    });
+  }
+  $('can-grp-import')?.addEventListener('click', () => $('can-grp-file')?.click());
+  $('can-grp-file')?.addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (file) await handleGroupImportFile(file);
+  });
+  $('can-grp-export')?.addEventListener('click', exportGroupJson);
+  $('can-grp-save')?.addEventListener('click', saveGroupToProject);
+  $('can-grp-start')?.addEventListener('click', startGroupSend);
+  $('can-grp-stop')?.addEventListener('click', () => stopCanTx('已停止分组发送'));
 
   // Filter dialog controls
   $('form-can-filters')?.addEventListener('submit', applyFiltersSubmit);
@@ -1303,6 +2136,49 @@ export function initCan() {
   });
   $('can-calc-close')?.addEventListener('click', () => closeDialog($('dlg-can-calc')));
 
+  // Real-time Capture, Bus Error Statistics & Baudrate Auto-Detection dialogs
+  $('form-can-capture')?.addEventListener('submit', startCaptureSubmit);
+  $('can-cap-stop')?.addEventListener('click', stopCaptureAction);
+  $('can-cap-cancel')?.addEventListener('click', () => closeDialog($('dlg-can-capture')));
+
+  $('can-err-flt-sub')?.addEventListener('change', renderErrorsDialog);
+  $('can-err-reset-bus')?.addEventListener('click', () => {
+    if (activeErrorsChannelId) controlSubChannel(activeErrorsChannelId, 'reset', 0);
+  });
+  $('can-err-exp')?.addEventListener('click', () => {
+    const ch = channelById(activeErrorsChannelId);
+    const st = getStore(ch);
+    if (!ch || !st || !st.errorLog.length) { toast('暂无可导出的错误记录'); return; }
+    downloadTextFile(`${channelName(ch).replace(/[^\w\u4e00-\u9fa5-]+/g, '_')}_can_errors.csv`, formatCanErrorCsv(st.errorLog));
+  });
+  $('can-err-clear')?.addEventListener('click', () => {
+    const ch = channelById(activeErrorsChannelId);
+    const st = getStore(ch);
+    if (!st) return;
+    st.errorLog = [];
+    st.errorBadge = 0;
+    for (const e of st.errorStats) { e.count = 0; e.peakTec = 0; e.peakRec = 0; }
+    renderErrorsDialog();
+    render();
+  });
+  $('can-err-close')?.addEventListener('click', () => closeDialog($('dlg-can-errors')));
+
+  $('form-can-detect')?.addEventListener('submit', startDetectSubmit);
+  $('can-det-mode')?.addEventListener('change', syncDetectForm);
+  $('can-det-stop')?.addEventListener('click', async () => {
+    const ch = channelById(activeDetectChannelId);
+    if (!ch) return;
+    try {
+      const { data } = await api('POST', `/channels/${seg(ch.id)}/can/detect-baud/stop`, {});
+      const rt = runtime(ch.id);
+      if (rt) rt.can = { ...(rt.can || {}), detect: data.detect };
+      renderDetectState(data.detect);
+    } catch (err) {
+      toast(`✕ 停止识别失败：${errorText(err)}`);
+    }
+  });
+  $('can-det-close')?.addEventListener('click', () => closeDialog($('dlg-can-detect')));
+
   // Subscriptions
   on('canFrame', (ev) => {
     const ch = channelById(ev.channelId);
@@ -1320,11 +2196,86 @@ export function initCan() {
     }
   });
   on('canStatus', (ev) => {
-    if (ev.channelId === S.selectedChannelId) render();
+    const ch = channelById(ev.channelId);
+    const st = getStore(ch);
+    if (st && Array.isArray(ev.subChannels)) {
+      const ts = Date.now();
+      for (const sc of ev.subChannels) {
+        const idx = Number(sc.index || 0);
+        if (idx >= 0 && idx < 4) {
+          const hist = st.loadHistory[idx];
+          hist.push({ t: ts, pct: Number(sc.busLoadPct || 0) });
+          if (hist.length > MAX_LOAD_POINTS) hist.shift();
+        }
+      }
+    }
+    if (ev.channelId === S.selectedChannelId) {
+      render();
+      if ($('dlg-can-errors')?.open) renderErrorsDialog();
+    }
   });
   on('canError', (ev) => {
+    const ch = channelById(ev.channelId);
+    const st = getStore(ch);
+    const subIdx = Number(ev.subChannel || 0);
+    const tec = Number(ev.txErrorCount || 0);
+    const rec = Number(ev.rxErrorCount || 0);
+    const isZlg = ch && ch.settings && ch.settings.driverMode === 'zlgcan';
+    if (st) {
+      const detail = isZlg && tec === 0 && rec === 0
+        ? '硬件上报总线错误 / Bus-Off（zlgcan.dll 固定返回 TEC/REC=0）'
+        : `状态变更：${(BUS_STATE_META[ev.busState] && BUS_STATE_META[ev.busState][0]) || ev.busState}`;
+      st.errorLog.push({
+        seq: ++st.errorSeq,
+        timeText: fmtTime(BigInt(Date.now()) * 1000n),
+        subChannel: subIdx,
+        busState: ev.busState || 'normal',
+        txErrorCount: tec,
+        rxErrorCount: rec,
+        detail,
+      });
+      if (st.errorLog.length > MAX_ERROR_LOG) st.errorLog.shift();
+      if (subIdx >= 0 && subIdx < 4) {
+        st.errorStats[subIdx].count++;
+        st.errorStats[subIdx].peakTec = Math.max(st.errorStats[subIdx].peakTec, tec);
+        st.errorStats[subIdx].peakRec = Math.max(st.errorStats[subIdx].peakRec, rec);
+      }
+      if (!$('dlg-can-errors')?.open) st.errorBadge = (st.errorBadge || 0) + 1;
+    }
+    if (ev.channelId === S.selectedChannelId) {
+      render();
+      if ($('dlg-can-errors')?.open) renderErrorsDialog();
+    }
+    if (ev.busState === 'busOff') {
+      toast(isZlg && tec === 0 && rec === 0
+        ? `CAN${subIdx} 检测到总线关闭/无应答（zlgcan.dll 统一上报 Bus-Off）`
+        : `CAN${subIdx} 进入 Bus-Off 状态（TEC ${tec} / REC ${rec}）`);
+    }
+  });
+  on('canTxTask', (ev) => {
+    const ch = channelById(ev.channelId);
+    const st = getStore(ch);
+    if (st) {
+      const cur = Number(ev.sentFrames || 0);
+      const prev = Number(st.lastTaskSent || 0);
+      if (cur > prev) st.sentCount += (cur - prev);
+      st.lastTaskSent = ev.running ? cur : 0;
+    }
+    if (ev.channelId === S.selectedChannelId) {
+      const msg = ev.lastError
+        ? `✕ 发送中断：${ev.lastError}`
+        : ev.running
+          ? `后端正在发送：已发 ${ev.sentFrames || 0} 帧（完成 ${ev.roundsCompleted || 0} 轮）`
+          : `✓ 发送完成：共发出 ${ev.sentFrames || 0} 帧（${ev.roundsCompleted || 0} 轮）`;
+      setText(ev.mode === 'group' ? $('can-grp-status') : $('can-tx-result'), msg);
+      render();
+    }
+  });
+  on('canCapture', (ev) => {
     if (ev.channelId === S.selectedChannelId) render();
-    if (ev.busState === 'busOff') toast(`CAN${ev.subChannel} 进入 Bus-Off 状态（TEC ${ev.txErrorCount} / REC ${ev.rxErrorCount}）`);
+  });
+  on('canDetect', (ev) => {
+    if (ev.channelId === activeDetectChannelId) renderDetectState(ev);
   });
   on('openCanCalculator', openCanCalculator);
   on('openCanFiltersDraft', openFiltersDraftDialog);

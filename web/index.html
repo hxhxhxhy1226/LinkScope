@@ -85,7 +85,7 @@
   <section class="picker channel-bar sub" aria-labelledby="picker-title">
     <div class="sub-hd">
       <div class="sub-brand-title">LinkScope</div>
-      <p>嵌入式调试助手 · <span id="side-version">v0.8.4</span></p>
+      <p>嵌入式调试助手 · <span id="side-version">v0.9.0</span></p>
     </div>
     <div class="picker-head sub-sec">
       <h2 id="picker-title">通道</h2>
@@ -373,9 +373,31 @@
             <button type="button" id="can-btn-reset" class="small btn-plain">复位</button>
             <button type="button" id="can-btn-filters" class="small btn-plain">硬件滤波</button>
             <button type="button" id="can-btn-calc" class="small btn-plain">波特率计算器</button>
+            <button type="button" id="can-btn-detect" class="small btn-plain">波特率识别</button>
+            <button type="button" id="can-btn-load" class="small pill-toggle" aria-pressed="false">负载曲线</button>
+            <button type="button" id="can-btn-errors" class="small btn-plain">错误统计 <span id="can-err-badge" class="can-err-badge" hidden>0</span></button>
+            <select id="can-repeater" class="compact-sel" aria-label="双通道中继模式" title="双通道中继转发模式">
+              <option value="disabled">中继：关</option>
+              <option value="ch0ToCh1">CAN0 → CAN1</option>
+              <option value="ch1ToCh0">CAN1 → CAN0</option>
+              <option value="bidirectional">CAN0 ↔ CAN1</option>
+            </select>
           </div>
         </div>
         <div id="can-sub-cards" class="can-sub-cards"></div>
+      </section>
+
+      <!-- 总线负载率实时曲线面板（可选展开） -->
+      <section id="can-load-panel" class="panel can-load-panel" aria-label="总线负载率实时曲线" hidden>
+        <div class="can-load-hd">
+          <b>总线负载率实时曲线 (0–100%)</b>
+          <div id="can-load-legend" class="can-load-legend"></div>
+          <span class="spacer"></span>
+          <button type="button" id="can-load-clear" class="small btn-plain">清空曲线</button>
+        </div>
+        <div class="can-load-wrap">
+          <canvas id="can-load-canvas" class="can-load-canvas"></canvas>
+        </div>
       </section>
 
       <!-- 中部 10 列实时帧列表与 6 维过滤工具栏 -->
@@ -417,6 +439,7 @@
             <button type="button" id="can-btn-clear" class="small btn-plain" title="清空当前视图缓存">清空</button>
             <button type="button" id="can-btn-exp-csv" class="small btn-plain" title="导出当前列表为 CSV">CSV</button>
             <button type="button" id="can-btn-exp-txt" class="small btn-plain" title="导出当前列表为 TXT">TXT</button>
+            <button type="button" id="can-btn-capture" class="small pill-toggle" aria-pressed="false" title="将实时收发帧直接流式写入本地 CSV / TXT 文件">实时存盘</button>
           </div>
         </div>
         <p id="can-pause-note" class="notice-line" hidden></p>
@@ -439,6 +462,12 @@
       <section id="can-composer" class="composer can-composer" aria-labelledby="h-can-send">
         <div class="cmp-top">
           <h3 id="h-can-send" class="can-send-title">帧发送</h3>
+          <div class="seg can-send-tabs" role="tablist" aria-label="发送工作模式">
+            <input type="radio" id="can-tab-single" name="can-send-tab" value="single" checked>
+            <label for="can-tab-single">单帧发送</label>
+            <input type="radio" id="can-tab-group" name="can-send-tab" value="group">
+            <label for="can-tab-group">分组发送</label>
+          </div>
           <span id="can-tx-sent-stat" class="pill mono">已发送 0 帧</span>
           <button type="button" id="can-tx-reset-cnt" class="small btn-plain">计数清零</button>
           <span class="spacer"></span>
@@ -448,43 +477,84 @@
           </button>
         </div>
         <div id="can-cmp-body" class="cmp-body">
-          <div class="can-tx-row">
-            <label class="fld-inline">子通道 <select id="can-tx-sub" class="compact-sel" aria-label="发送子通道"></select></label>
-            <label class="fld-inline">模式 <select id="can-tx-mode" class="compact-sel" aria-label="发送模式">
-              <option value="normal">正常发送</option>
-              <option value="singleShot">单次发送</option>
-              <option value="selfTest">自发自收</option>
-              <option value="singleSelfTest">单次自发自收</option>
-            </select></label>
-            <label class="fld-inline">协议 <select id="can-tx-proto" class="compact-sel" aria-label="发送协议">
-              <option value="canfd">CANFD</option>
-              <option value="can">CAN</option>
-            </select></label>
-            <label class="fld-inline"><input type="checkbox" id="can-tx-brs" checked>BRS 加速</label>
-            <label class="fld-inline">格式 <select id="can-tx-fmt" class="compact-sel" aria-label="帧格式">
-              <option value="standard">标准帧</option>
-              <option value="extended">扩展帧</option>
-            </select></label>
-            <label class="fld-inline">类型 <select id="can-tx-type" class="compact-sel" aria-label="帧类型">
-              <option value="data">数据帧</option>
-              <option value="remote">远程帧</option>
-            </select></label>
-            <label class="fld-inline">帧 ID(Hex) <input id="can-tx-id" class="mono can-id-input" value="0x00000100" maxlength="10" autocomplete="off" spellcheck="false" aria-label="发送帧 ID"></label>
-            <label class="fld-inline">长度 DLC <select id="can-tx-dlc" class="compact-sel mono" aria-label="数据长度 DLC"></select></label>
+          <div id="can-single-pane">
+            <div class="can-tx-row">
+              <label class="fld-inline">子通道 <select id="can-tx-sub" class="compact-sel" aria-label="发送子通道"></select></label>
+              <label class="fld-inline">模式 <select id="can-tx-mode" class="compact-sel" aria-label="发送模式">
+                <option value="normal">正常发送</option>
+                <option value="singleShot">单次发送</option>
+                <option value="selfTest">自发自收</option>
+                <option value="singleSelfTest">单次自发自收</option>
+              </select></label>
+              <label class="fld-inline">协议 <select id="can-tx-proto" class="compact-sel" aria-label="发送协议">
+                <option value="canfd">CANFD</option>
+                <option value="can">CAN</option>
+              </select></label>
+              <label class="fld-inline"><input type="checkbox" id="can-tx-brs" checked>BRS 加速</label>
+              <label class="fld-inline">格式 <select id="can-tx-fmt" class="compact-sel" aria-label="帧格式">
+                <option value="standard">标准帧</option>
+                <option value="extended">扩展帧</option>
+              </select></label>
+              <label class="fld-inline">类型 <select id="can-tx-type" class="compact-sel" aria-label="帧类型">
+                <option value="data">数据帧</option>
+                <option value="remote">远程帧</option>
+              </select></label>
+              <label class="fld-inline">帧 ID(Hex) <input id="can-tx-id" class="mono can-id-input" value="0x00000100" maxlength="10" autocomplete="off" spellcheck="false" aria-label="发送帧 ID"></label>
+              <label class="fld-inline">长度 DLC <select id="can-tx-dlc" class="compact-sel mono" aria-label="数据长度 DLC"></select></label>
+            </div>
+            <div class="can-tx-row can-tx-row-data">
+              <label class="fld-inline can-data-wrap">数据(Hex) <input id="can-tx-data" class="mono can-data-input" value="01 02 03 04 05 06 07 08" autocomplete="off" spellcheck="false" placeholder="空格分隔十六进制字节，不足 DLC 自动补 00"></label>
+              <label class="fld-inline" title="1=单次；>1 按周期发送指定次数；-1 持续发送直到点击停止">次数 <input id="can-tx-count" type="number" min="-1" max="10000000" value="1" class="short-number mono" aria-label="发送次数"></label>
+              <label class="fld-inline" title="0 = 后端全速发送（受硬件仲裁/队列约束）；>0 为间隔毫秒">周期 <input id="can-tx-period" type="number" min="0" max="3600000" value="100" class="short-number mono" aria-label="发送周期毫秒"><span class="hint">ms</span></label>
+              <label class="fld-inline"><input type="checkbox" id="can-tx-inc-id">ID 递增</label>
+              <label class="fld-inline"><input type="checkbox" id="can-tx-inc-data">数据递增</label>
+              <button type="button" id="can-tx-send" class="primary small">发送</button>
+              <button type="button" id="can-tx-stop" class="small btn-red" hidden>停止</button>
+            </div>
+            <div class="send-foot">
+              <p id="can-tx-preview" class="preview mono"></p>
+              <p id="can-tx-reason" class="reason-line" hidden></p>
+              <p id="can-tx-result" class="result-line" aria-live="polite"></p>
+            </div>
           </div>
-          <div class="can-tx-row can-tx-row-data">
-            <label class="fld-inline can-data-wrap">数据(Hex) <input id="can-tx-data" class="mono can-data-input" value="01 02 03 04 05 06 07 08" autocomplete="off" spellcheck="false" placeholder="空格分隔十六进制字节，不足 DLC 自动补 00"></label>
-            <label class="fld-inline" title="1=单次；>1 按周期发送指定次数；-1 持续发送直到点击停止">次数 <input id="can-tx-count" type="number" min="-1" max="10000000" value="1" class="short-number mono" aria-label="发送次数"></label>
-            <label class="fld-inline">周期 <input id="can-tx-period" type="number" min="1" max="3600000" value="100" class="short-number mono" aria-label="发送周期毫秒"><span class="hint">ms</span></label>
-            <label class="fld-inline"><input type="checkbox" id="can-tx-inc-id">ID 递增</label>
-            <label class="fld-inline"><input type="checkbox" id="can-tx-inc-data">数据递增</label>
-            <button type="button" id="can-tx-send" class="primary small">发送</button>
-            <button type="button" id="can-tx-stop" class="small btn-red" hidden>停止</button>
-          </div>
-          <div class="send-foot">
-            <p id="can-tx-preview" class="preview mono"></p>
-            <p id="can-tx-reason" class="reason-line" hidden></p>
-            <p id="can-tx-result" class="result-line" aria-live="polite"></p>
+
+          <!-- 分组发送列表调度面板 -->
+          <div id="can-grp-pane" hidden>
+            <div class="can-grp-bar">
+              <button type="button" id="can-grp-add" class="small btn-plain">+ 添加帧</button>
+              <button type="button" id="can-grp-all" class="small btn-plain">全选</button>
+              <button type="button" id="can-grp-none" class="small btn-plain">全不选</button>
+              <button type="button" id="can-grp-clear" class="small btn-plain">清空</button>
+              <label class="fld-inline">模式 <select id="can-grp-mode" class="compact-sel" aria-label="分组发送模式">
+                <option value="0">正常发送</option>
+                <option value="1">单次发送</option>
+                <option value="2">自发自收</option>
+                <option value="3">单次自发自收</option>
+              </select></label>
+              <label class="fld-inline" title="每轮分组完成后等待毫秒，0=全速连续轮询">轮周期 <input id="can-grp-period" type="number" min="0" max="3600000" value="1000" class="short-number mono"><span class="hint">ms</span></label>
+              <label class="fld-inline" title="-1 持续循环直到点击停止">轮次 <input id="can-grp-repeat" type="number" min="-1" max="10000000" value="1" class="short-number mono"></label>
+              <label class="fld-inline"><input type="checkbox" id="can-grp-inc-id">ID 递增</label>
+              <label class="fld-inline"><input type="checkbox" id="can-grp-inc-data">数据递增</label>
+              <span class="spacer"></span>
+              <input type="file" id="can-grp-file" accept=".json,application/json" hidden>
+              <button type="button" id="can-grp-import" class="small btn-plain">导入</button>
+              <button type="button" id="can-grp-export" class="small btn-plain">导出</button>
+              <button type="button" id="can-grp-save" class="small btn-plain">保存工程</button>
+              <button type="button" id="can-grp-start" class="small btn-green">启动分组</button>
+              <button type="button" id="can-grp-stop" class="small btn-red" hidden>停止分组</button>
+            </div>
+            <div class="table-wrap can-grp-table-wrap">
+              <table class="grid tb can-grp-table">
+                <thead>
+                  <tr>
+                    <th>启用</th><th>通道</th><th>格式</th><th>类型</th><th>协议</th><th>BRS</th>
+                    <th>帧 ID(Hex)</th><th>DLC</th><th>数据 (Hex)</th><th>延时(ms)</th><th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="can-grp-rows"></tbody>
+              </table>
+            </div>
+            <p id="can-grp-status" class="result-line" aria-live="polite"></p>
           </div>
         </div>
       </section>
@@ -1381,6 +1451,144 @@
     <div class="dlg-actions modal-ft sheet-ft">
       <button type="button" id="can-calc-close" class="btn-plain">关闭</button>
       <button type="button" id="can-calc-use" class="primary sheet-primary" hidden>填入当前配置</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- CAN 实时存盘配置弹窗 -->
+<dialog id="dlg-can-capture" class="dlg sheet-dlg" aria-labelledby="can-cap-title">
+  <form id="form-can-capture" novalidate>
+    <div class="modal-hd sheet-hd">
+      <h2 id="can-cap-title">实时存盘（流式写盘）</h2>
+      <p class="sheet-sub">收发帧不经过浏览器内存队列，由 C++ 原生服务直接写入磁盘文件</p>
+    </div>
+    <div class="modal-bd sheet-bd">
+      <div class="form-grid cfg-grid">
+        <div class="fld">
+          <label for="can-cap-fmt" class="fl">导出文件格式</label>
+          <select id="can-cap-fmt">
+            <option value="csv">CSV 表格（UTF-8 BOM，Excel 兼容）</option>
+            <option value="txt">TXT 纯文本（等宽列对齐）</option>
+          </select>
+        </div>
+        <div class="fld">
+          <label for="can-cap-split" class="fl">自动分卷大小 (MB)</label>
+          <input id="can-cap-split" type="number" min="0" max="1024" value="0" class="mono">
+          <span class="hint">填 0 表示不分卷；&gt;0 自动按 _part002 切分</span>
+        </div>
+        <div class="fld wide" id="can-cap-live-box" hidden>
+          <span class="fl">当前存盘状态</span>
+          <p id="can-cap-live-info" class="mono hint"></p>
+        </div>
+      </div>
+      <p id="can-cap-err" class="form-error" role="alert" hidden></p>
+    </div>
+    <div class="dlg-actions modal-ft sheet-ft">
+      <button type="button" id="can-cap-cancel" class="btn-plain">关闭</button>
+      <button type="button" id="can-cap-stop" class="btn-red" hidden>停止存盘</button>
+      <button type="submit" id="can-cap-start" class="primary sheet-primary">选择文件并开始</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- CAN 总线错误统计与 10000 条记录弹窗 -->
+<dialog id="dlg-can-errors" class="dlg dlg-wide sheet-dlg" aria-labelledby="can-err-title">
+  <div class="modal-hd sheet-hd">
+    <h2 id="can-err-title">总线错误统计与历史记录</h2>
+    <p class="sheet-sub">各通道 TEC / REC 实时计数、Bus-Off 告警与最多 10,000 条错误状态变化日志</p>
+  </div>
+  <div class="modal-bd sheet-bd">
+    <div id="can-err-cards" class="can-err-cards"></div>
+    <div id="can-err-alarm" class="can-err-alarm" hidden>
+      <span id="can-err-alarm-msg"></span>
+      <button type="button" id="can-err-reset-bus" class="small btn-red">一键复位总线</button>
+    </div>
+    <p id="can-err-drv-note" class="hint" hidden></p>
+    <div class="can-flt-bar">
+      <label class="fld-inline">子通道 <select id="can-err-flt-sub" class="compact-sel mono"><option value="">全部</option></select></label>
+      <span id="can-err-count" class="hint mono">0 条记录</span>
+      <span class="spacer"></span>
+      <button type="button" id="can-err-exp" class="small btn-plain">导出 CSV</button>
+      <button type="button" id="can-err-clear" class="small btn-plain">清空日志</button>
+    </div>
+    <div class="table-wrap can-err-log-wrap">
+      <table class="grid tb">
+        <thead><tr><th>#</th><th>时间</th><th>通道</th><th>状态</th><th>TEC</th><th>REC</th><th>详情</th></tr></thead>
+        <tbody id="can-err-rows"></tbody>
+      </table>
+    </div>
+  </div>
+  <div class="dlg-actions modal-ft sheet-ft">
+    <button type="button" id="can-err-close" class="primary sheet-primary">关闭</button>
+  </div>
+</dialog>
+
+<!-- CAN 波特率自动识别向导弹窗 -->
+<dialog id="dlg-can-detect" class="dlg dlg-wide sheet-dlg" aria-labelledby="can-det-title">
+  <form id="form-can-detect" novalidate>
+    <div class="modal-hd sheet-hd">
+      <h2 id="can-det-title">总线波特率自动识别</h2>
+      <p class="sheet-sub">在总线上有设备发送报文时，被动侦测仲裁域及数据域波特率并支持一键应用</p>
+    </div>
+    <div class="modal-bd sheet-bd">
+      <div class="form-grid cfg-grid">
+        <div class="fld">
+          <label for="can-det-sub" class="fl">目标子通道</label>
+          <select id="can-det-sub" class="mono"></select>
+        </div>
+        <div class="fld">
+          <label for="can-det-mode" class="fl">识别方式</label>
+          <select id="can-det-mode">
+            <option value="quick">快速识别（15 种常用仲裁 + 11 种常用数据波特率）</option>
+            <option value="full">全范围 BRP 扫描（按采样点枚举 60 MHz 分频）</option>
+          </select>
+        </div>
+        <div class="fld">
+          <label for="can-det-fd" class="fl">目标总线协议</label>
+          <select id="can-det-fd">
+            <option value="canfd">CANFD（先识别仲裁域，再识别数据域）</option>
+            <option value="can">经典 CAN（仅识别仲裁域）</option>
+          </select>
+        </div>
+        <div class="fld">
+          <label for="can-det-dwell" class="fl">单步侦听时长 (ms)</label>
+          <input id="can-det-dwell" type="number" min="100" max="2000" value="350" class="mono">
+        </div>
+        <div id="can-det-full-box" class="form-grid cfg-grid wide" hidden>
+          <div class="fld">
+            <label for="can-det-brp-min" class="fl">起始 BRP (1–1024)</label>
+            <input id="can-det-brp-min" type="number" min="1" max="1024" value="1" class="mono">
+          </div>
+          <div class="fld">
+            <label for="can-det-brp-max" class="fl">结束 BRP (1–1024)</label>
+            <input id="can-det-brp-max" type="number" min="1" max="1024" value="64" class="mono">
+          </div>
+          <div class="fld">
+            <label for="can-det-sp" class="fl">目标采样点 (%)</label>
+            <input id="can-det-sp" type="number" min="50" max="90" step="0.5" value="75" class="mono">
+          </div>
+          <div class="fld">
+            <label for="can-det-sjw" class="fl">SJW (1–4)</label>
+            <input id="can-det-sjw" type="number" min="1" max="4" value="1" class="mono">
+          </div>
+        </div>
+      </div>
+      <div class="can-det-prog-row">
+        <progress id="can-det-prog" class="can-det-prog" max="100" value="0"></progress>
+        <span id="can-det-status" class="hint mono">就绪：请确保总线上有其他节点持续发帧后点击开始识别</span>
+      </div>
+      <div class="table-wrap can-det-res-wrap">
+        <table class="grid tb">
+          <thead><tr><th>探测结果</th><th>协议</th><th>仲裁波特率</th><th>数据波特率</th><th>操作</th></tr></thead>
+          <tbody id="can-det-results"></tbody>
+        </table>
+      </div>
+      <p id="can-det-err" class="form-error" role="alert" hidden></p>
+    </div>
+    <div class="dlg-actions modal-ft sheet-ft">
+      <button type="button" id="can-det-close" class="btn-plain">关闭</button>
+      <button type="button" id="can-det-stop" class="btn-red" hidden>停止识别</button>
+      <button type="submit" id="can-det-start" class="primary sheet-primary">开始识别</button>
     </div>
   </form>
 </dialog>

@@ -1046,6 +1046,55 @@ try {
     await page.setViewportSize({ width: 1280, height: 720 });
     await selectChannel('回环 TCP 客户端');
     await closeSelected(clientId);
+
+    // 6. CAN / CANFD workbench UI & narrow viewport audit (never opens a real COM port)
+    const snapBeforeCan = await snapshot();
+    const canCreateRes = await api('/channels', 'POST', {
+      displayName: 'E2E 虚拟 CANFD',
+      type: 'canFd',
+      expectedRevision: snapBeforeCan.projectRevision,
+      settings: {
+        driverMode: 'native',
+        portName: 'COM999',
+        deviceType: 41,
+        deviceIndex: 0,
+        channelCount: 2,
+        saveToFlash: false,
+        channels: [
+          { enabled: true, protocol: 'canfd', canfdStandard: 'iso', workMode: 'normal', arbBaud: 500000, dataBaud: 2000000, customBaud: false, arbTiming: { brp: 6, tseg1: 14, tseg2: 5, sjw: 1 }, dataTiming: { brp: 3, tseg1: 6, tseg2: 3, sjw: 1 }, customBaudString: '', resistanceEnabled: false, filterEnabled: false, filters: [] },
+          { enabled: true, protocol: 'canfd', canfdStandard: 'iso', workMode: 'normal', arbBaud: 500000, dataBaud: 2000000, customBaud: false, arbTiming: { brp: 6, tseg1: 14, tseg2: 5, sjw: 1 }, dataTiming: { brp: 3, tseg1: 6, tseg2: 3, sjw: 1 }, customBaudString: '', resistanceEnabled: false, filterEnabled: false, filters: [] },
+        ],
+      },
+    });
+    assert.equal(canCreateRes.status, 201);
+    const canId = canCreateRes.data.channel.id;
+    await selectChannel('E2E 虚拟 CANFD');
+    await showView('can');
+    await page.locator('#can-workspace').waitFor({ state: 'visible' });
+    await page.locator('#can-btn-load').click();
+    await page.locator('#can-load-panel').waitFor({ state: 'visible' });
+    await page.locator('#can-tab-group').check();
+    await page.locator('#can-grp-pane').waitFor({ state: 'visible' });
+    await page.locator('#can-btn-calc').click();
+    await page.locator('#dlg-can-calc').waitFor({ state: 'visible' });
+    await page.locator('#can-calc-close').click();
+    await page.locator('#can-btn-errors').click();
+    await page.locator('#dlg-can-errors').waitFor({ state: 'visible' });
+    await page.locator('#can-err-close').click();
+    await page.locator('#can-btn-detect').click();
+    await page.locator('#dlg-can-detect').waitFor({ state: 'visible' });
+    await page.locator('#can-det-close').click();
+    for (const vp of [{ width: 640, height: 720, tag: '640x720' }, { width: 640, height: 360, tag: '640x360' }]) {
+      await page.setViewportSize({ width: vp.width, height: vp.height });
+      await sleep(80);
+      await checkNoHorizontalOverflow(`can-workbench-${vp.tag}`);
+    }
+    await page.locator('#can-btn-load').click();
+    await page.setViewportSize({ width: 1280, height: 720 });
+    const snapAfterCan = await snapshot();
+    const canDelRes = await api(`/channels/${canId}?expectedRevision=${encodeURIComponent(snapAfterCan.projectRevision)}`, 'DELETE');
+    assert.equal(canDelRes.status, 200);
+    await showView('terminal');
     return {
       hexCrlfSum8Verified: 'AA55C90101CB0D0A',
       multiSendCheckedLoopStopShortcutsAndJsonRoundtripVerified: true,

@@ -34,6 +34,7 @@ void leakTransport(std::unique_ptr<hal::Transport>& t) {
 // When the OS did not finish pending I/O in time the transport keeps memory the OS may
 // still write to (hal/transport.h), so it is leaked together with its proxy.
 bool shutdownUnlocked(Instance& inst, int timeoutMs) {
+  stopCanBackgroundTasksUnlocked(inst);
   bool ok = true;
   if (inst.transport) ok = inst.transport->shutdown(timeoutMs);
   if (inst.proxy) inst.proxy->detach();
@@ -177,6 +178,7 @@ void Engine::Impl::runOpen(ChannelRuntime& rt, Job& job, std::unique_lock<std::m
     inst->can.active = true;
     inst->can.driverMode = can->driverMode;
     inst->can.channelCount = can->channelCount;
+    for (auto& c : inst->can.rxFrameCounter) c.store(0, std::memory_order_relaxed);
     if (hal::CanTransport* ct = inst->transport->asCanTransport()) {
       inst->can.hardwareInfo = ct->deviceInfo();
       inst->can.status = ct->latestStatus();
@@ -222,6 +224,7 @@ void Engine::Impl::runClose(ChannelRuntime& rt, Job& job, std::unique_lock<std::
   }
   Instance* inst = rt.inst.get();
   lock.unlock();
+  stopCanBackgroundTasksUnlocked(*inst);
   // Callbacks may still deliver until shutdown() returns; they see state closing.
   const bool ok = inst->transport->shutdown(opt.closeTimeoutMs);
   if (inst->proxy) inst->proxy->detach();

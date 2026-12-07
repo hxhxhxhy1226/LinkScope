@@ -583,6 +583,12 @@ void ApiServer::Impl::addRoutes() {
   svr.Post("/api/v1/channels/:id/can/control", withIdBody(&E::canControlSubChannel));
   svr.Post("/api/v1/channels/:id/can/filters", withIdBody(&E::canApplyFilters));
   svr.Post("/api/v1/channels/:id/can/repeater", withIdBody(&E::canSetRepeater));
+  svr.Post("/api/v1/channels/:id/can/tx-task/start", withIdBody(&E::canStartTxTask));
+  svr.Post("/api/v1/channels/:id/can/tx-task/stop", withId(&E::canStopTxTask, B::Optional));
+  svr.Post("/api/v1/channels/:id/can/capture/start", withIdBody(&E::canStartCapture));
+  svr.Post("/api/v1/channels/:id/can/capture/stop", withId(&E::canStopCapture, B::Optional));
+  svr.Post("/api/v1/channels/:id/can/detect-baud/start", withIdBody(&E::canStartBaudDetect));
+  svr.Post("/api/v1/channels/:id/can/detect-baud/stop", withId(&E::canStopBaudDetect, B::Optional));
   svr.Get("/api/v1/operations/:id", withId(&E::getOperation, B::None));
   svr.Post("/api/v1/events-ticket", route(A::Session, B::Required, nullptr,
                                           [this](Ctx& c, Response& res) { issueTicket(c, res); }));

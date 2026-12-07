@@ -39,6 +39,86 @@ export const TX_MODE_TEXT = {
   singleSelfTest: '单次自发自收',
 };
 
+export const CAN_LOAD_COLORS = ['#007aff', '#16a34a', '#d97706', '#9333ea'];
+
+export const CAN_REPEATER_OPTIONS = [
+  { value: 'disabled', label: '中继：关' },
+  { value: 'ch0ToCh1', label: 'CAN0 → CAN1' },
+  { value: 'ch1ToCh0', label: 'CAN1 → CAN0' },
+  { value: 'bidirectional', label: 'CAN0 ↔ CAN1' },
+];
+
+export function defaultCanGroupItem(sub = 0, supportsCanFd = true) {
+  return {
+    enabled: true,
+    channelIndex: Number(sub) || 0,
+    id: 0x100,
+    extended: false,
+    remote: false,
+    canfd: !!supportsCanFd,
+    brs: !!supportsCanFd,
+    dlc: 8,
+    dataHex: '01 02 03 04 05 06 07 08',
+    delayMs: 100,
+  };
+}
+
+export function defaultCanGroupSend(supportsCanFd = true) {
+  return {
+    periodMs: 1000,
+    repeatCount: 1,
+    txMode: 0,
+    items: [defaultCanGroupItem(0, supportsCanFd)],
+  };
+}
+
+export function normalizeCanGroupSend(raw, channelCount = 1, supportsCanFd = true) {
+  const count = [1, 2, 4].includes(Number(channelCount)) ? Number(channelCount) : 1;
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const periodNum = Number(src.periodMs);
+  const repeatNum = Number(src.repeatCount);
+  const modeNum = Number(src.txMode);
+  const periodMs = Number.isInteger(periodNum) && periodNum >= 0 && periodNum <= 3600000 ? periodNum : 1000;
+  const repeatCount = Number.isInteger(repeatNum) && (repeatNum === -1 || (repeatNum >= 1 && repeatNum <= 10000000)) ? repeatNum : 1;
+  const txMode = Number.isInteger(modeNum) && modeNum >= 0 && modeNum <= 3 ? modeNum : 0;
+
+  const rawItems = Array.isArray(src.items) ? src.items.slice(0, 200) : [];
+  const items = rawItems.map((it, idx) => {
+    const r = it && typeof it === 'object' ? it : {};
+    const ch = Number.isInteger(Number(r.channelIndex)) && Number(r.channelIndex) >= 0 && Number(r.channelIndex) < count
+      ? Number(r.channelIndex)
+      : 0;
+    const extended = !!r.extended;
+    const maxId = extended ? 0x1FFFFFFF : 0x7FF;
+    const rawId = Number(r.id);
+    const id = Number.isInteger(rawId) && rawId >= 0 && rawId <= maxId ? rawId : (0x100 + idx) & maxId;
+    const canfd = supportsCanFd && !!r.canfd;
+    const remote = !canfd && !!r.remote;
+    const brs = canfd && !!r.brs;
+    const rawDlc = Number(r.dlc);
+    let dlc = Number.isInteger(rawDlc) ? rawDlc : 8;
+    if (remote) dlc = Math.max(0, Math.min(8, dlc));
+    else if (canfd) dlc = CANFD_DLC_LIST.includes(dlc) ? dlc : normalizeCanFdDlc(dlc);
+    else dlc = Math.max(0, Math.min(8, dlc));
+    const prep = prepareCanData(r.dataHex || '', dlc, remote);
+    const delayNum = Number(r.delayMs);
+    const delayMs = Number.isInteger(delayNum) && delayNum >= 0 && delayNum <= 60000 ? delayNum : 100;
+    return {
+      enabled: r.enabled !== false,
+      channelIndex: ch,
+      id,
+      extended,
+      remote,
+      canfd,
+      brs,
+      dlc,
+      dataHex: prep.error ? toHex(new Uint8Array(remote ? 0 : dlc)) : prep.hex,
+      delayMs,
+    };
+  });
+  return { periodMs, repeatCount, txMode, items };
+}
+
 export function findCanDeviceType(deviceType) {
   const n = Number(deviceType);
   return CAN_DEVICE_TYPES.find((d) => d.value === n) || null;
@@ -203,4 +283,21 @@ export function formatCanTxt(rows, merged = false) {
     lines.push(`${first} ${t} ${dir} ${ch} ${id} ${ftype} ${fmt} ${proto} ${dlc} ${r.dataHex || ''}`);
   }
   return `${lines.join('\r\n')}\r\n`;
+}
+
+export function formatCanErrorCsv(rows) {
+  const header = ['序号', '时间', '通道', '总线状态', 'TEC', 'REC', '说明'];
+  const lines = [header.map(csvCell).join(',')];
+  for (const r of rows) {
+    lines.push([
+      r.seq,
+      r.timeText,
+      `CAN${r.subChannel}`,
+      (BUS_STATE_META[r.busState] && BUS_STATE_META[r.busState][0]) || r.busState || '',
+      r.txErrorCount ?? 0,
+      r.rxErrorCount ?? 0,
+      r.detail || '',
+    ].map(csvCell).join(','));
+  }
+  return `\uFEFF${lines.join('\r\n')}\r\n`;
 }

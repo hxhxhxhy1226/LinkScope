@@ -109,7 +109,11 @@ std::string dialogError(HRESULT hr) {
 
 // Shows one dialog. Returns the chosen path; nullopt with *failure == S_OK when the user
 // or cancel() closed it, nullopt with a failing *failure when it could not be shown.
-std::optional<std::wstring> showDialog(bool save, const std::wstring& suggestedName,
+std::optional<std::wstring> showDialog(bool save, const std::wstring& title,
+                                       const std::wstring& filterLabel,
+                                       const std::wstring& filterSpec,
+                                       const std::wstring& defaultExt,
+                                       const std::wstring& suggestedName,
                                        const std::wstring& currentPath,
                                        const std::atomic<bool>& cancelled, HRESULT* failure) {
   ComRef<IFileDialog> dlg;
@@ -125,13 +129,13 @@ std::optional<std::wstring> showDialog(bool save, const std::wstring& suggestedN
     options |= save ? FOS_OVERWRITEPROMPT : FOS_FILEMUSTEXIST;
     dlg->SetOptions(options);
   }
-  const COMDLG_FILTERSPEC types[] = {{L"工程文件 (*.json)", L"*.json"},
+  const COMDLG_FILTERSPEC types[] = {{filterLabel.c_str(), filterSpec.c_str()},
                                      {L"所有文件 (*.*)", L"*.*"}};
   dlg->SetFileTypes(2, types);
   dlg->SetFileTypeIndex(1);
-  dlg->SetTitle(save ? L"保存工程" : L"加载工程");
+  dlg->SetTitle(title.c_str());
   if (save) {
-    dlg->SetDefaultExtension(L"json");
+    if (!defaultExt.empty()) dlg->SetDefaultExtension(defaultExt.c_str());
     if (!suggestedName.empty()) dlg->SetFileName(suggestedName.c_str());
   }
   const std::wstring folder = existingFolderOf(currentPath);
@@ -172,7 +176,11 @@ std::optional<std::wstring> showDialog(bool save, const std::wstring& suggestedN
 }
 
 // Each pick runs in its own single-threaded apartment on the calling thread.
-std::optional<std::wstring> runPick(bool save, const std::wstring& suggestedName,
+std::optional<std::wstring> runPick(bool save, const std::wstring& title,
+                                    const std::wstring& filterLabel,
+                                    const std::wstring& filterSpec,
+                                    const std::wstring& defaultExt,
+                                    const std::wstring& suggestedName,
                                     const std::wstring& currentPath,
                                     const std::atomic<bool>& cancelled, std::string* error) {
   if (error) error->clear();
@@ -183,7 +191,8 @@ std::optional<std::wstring> runPick(bool save, const std::wstring& suggestedName
     return std::nullopt;
   }
   HRESULT failure = S_OK;
-  std::optional<std::wstring> path = showDialog(save, suggestedName, currentPath, cancelled, &failure);
+  std::optional<std::wstring> path = showDialog(save, title, filterLabel, filterSpec, defaultExt,
+                                                suggestedName, currentPath, cancelled, &failure);
   CoUninitialize();
   if (FAILED(failure) && error) *error = dialogError(failure);
   return path;
@@ -200,13 +209,25 @@ FileDialogPicker::~FileDialogPicker() = default;
 
 std::optional<std::wstring> FileDialogPicker::pickOpen(const std::wstring& currentPath,
                                                        std::string* error) {
-  return runPick(false, std::wstring(), currentPath, impl_->cancelled, error);
+  return runPick(false, L"加载工程", L"工程文件 (*.json)", L"*.json", L"json", std::wstring(),
+                 currentPath, impl_->cancelled, error);
 }
 
 std::optional<std::wstring> FileDialogPicker::pickSave(const std::wstring& suggestedName,
                                                        const std::wstring& currentPath,
                                                        std::string* error) {
-  return runPick(true, suggestedName, currentPath, impl_->cancelled, error);
+  return runPick(true, L"保存工程", L"工程文件 (*.json)", L"*.json", L"json", suggestedName,
+                 currentPath, impl_->cancelled, error);
+}
+
+std::optional<std::wstring> FileDialogPicker::pickSaveFile(const std::wstring& title,
+                                                           const std::wstring& filterLabel,
+                                                           const std::wstring& filterSpec,
+                                                           const std::wstring& defaultExt,
+                                                           const std::wstring& suggestedName,
+                                                           std::string* error) {
+  return runPick(true, title, filterLabel, filterSpec, defaultExt, suggestedName, std::wstring(),
+                 impl_->cancelled, error);
 }
 
 void FileDialogPicker::cancel() { impl_->cancelled.store(true); }

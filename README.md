@@ -9,7 +9,7 @@
 Windows C++17 原生服务独占底层硬件通信，系统浏览器提供零外部依赖的离线工作台。<br>
 点击左侧通道即刻直切接收页面，RTT 日志五色分级高亮，收发每一字节真实可核。
 
-![version](https://img.shields.io/badge/version-0.8.4-0969da)
+![version](https://img.shields.io/badge/version-0.9.0-0969da)
 ![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0969da)
 ![Backend](https://img.shields.io/badge/C%2B%2B17-Native%20Win32-1a7f37)
 ![Channels](https://img.shields.io/badge/Serial%20%C2%B7%20RTT-TCP%20%C2%B7%20UDP%20%C2%B7%20Modbus%20%C2%B7%20CANFD-0969da)
@@ -36,7 +36,7 @@ LinkScope 面向**嵌入式固件开发与现场多协议联调**，由 Windows 
 | **多条分页与文件分包** | 双列 10 槽位 × 20 页多条面板，支持勾选序列循环、`0–9` / `Alt+0–9` 快捷键触发、JSON 导入导出与工程同步；支持最大 `16 MiB` 本地文件按 `64–4096 B` 惰性分包下发与确认字节进度追踪。 |
 | **VOFA+ 兼容实时波形** | 内置 `FireWater`（CSV/KV 文本）、`JustFloat`（IEEE-754 float32 LE）与 `CustomFrame`（自定义帧头/类型/缩放/校验）三引擎，支持 16 通道 × 5000 点历史、缩放平移、十字准星、CSV 导出与底部快捷调参。 |
 | **Modbus 主站与帧解析** | 支持 RTU / TCP 八种常用功能码组帧预览、分段应答匹配、写操作二次确认，精准区分正常应答、异常码、超时、迟到帧与 CRC/MBAP 错帧。 |
-| **CAN / CANFD 工作台 (ZQWL USB-CANFD)** | 支持 `native` USB-CDC 免 DLL 协议与可选 `zlgcan.dll` (x64) 加载；提供设备扫描、1/2/4 子通道参数与启停/复位控制、10 列帧监控与 6 维过滤、方向隔离同 ID 合并、14 组硬件滤波、60 MHz 波特率计算器及单帧/循环递增发送。 |
+| **CAN / CANFD 全功能工作台 (ZQWL USB-CANFD)** | 支持 `native` USB-CDC 免 DLL 协议与内置可选 `drivers/zlgcan.dll` (x64)；覆盖设备扫描、1/2/4 通道参数/启停/复位/硬件滤波、10 列监控与 6 维过滤、方向隔离同 ID 合并、60 MHz 计算器与 ZLG 字符串反解、0 ms 全速及分组发送调度、原生流式 CSV/TXT 实时存盘（支持按 MB 自动分卷）、多通道总线负载率实时曲线、10,000 条总线错误统计日志、波特率自动识别向导及双通道中继转发。 |
 | **工程原子保存与安全边界** | 仅监听本机 `127.0.0.1`，一次性启动码兑换会话，离线零 CDN 外链；工程配置支持 NTFS 原子保存，关闭或刷新页面不误关设备、不静默重发任何字节。 |
 
 <div align="center">
@@ -49,7 +49,7 @@ LinkScope 面向**嵌入式固件开发与现场多协议联调**，由 Windows 
 
 ### 1. 直接运行便携版
 
-完整解压 `EmbeddedDebugTerminal-0.8.4-win64.zip`（保持 `EmbeddedDebugTerminal.exe`、`web/`、`drivers/` 与 `licenses/` 相对目录不变），双击运行 `EmbeddedDebugTerminal.exe` 即可自动在默认浏览器打开调试工作台；右下角系统托盘图标支持随时重新打开页面或安全退出服务。运行时无需安装 Qt、Electron、Node.js 或额外运行库。
+完整解压 `EmbeddedDebugTerminal-0.9.0-win64.zip`（保持 `EmbeddedDebugTerminal.exe`、`web/`、`drivers/` 与 `licenses/` 相对目录不变），双击运行 `EmbeddedDebugTerminal.exe` 即可自动在默认浏览器打开调试工作台；右下角系统托盘图标支持随时重新打开页面或安全退出服务。运行时无需安装 Qt、Electron、Node.js 或额外运行库。
 
 ### 2. 从源码构建与验证
 
@@ -67,7 +67,7 @@ ctest --test-dir build-release --output-on-failure --no-tests=error --parallel 3
 node --test tests/test_web.mjs tests/test_file_send.mjs tests/test_waveform.mjs tests/test_send_workflow.mjs tests/test_canfd.mjs
 
 # 4. 安装便携目录并生成发布压缩包
-cmake --install build-release --prefix release/EmbeddedDebugTerminal-0.8.4-win64
+cmake --install build-release --prefix release/EmbeddedDebugTerminal-0.9.0-win64
 cpack --config build-release/CPackConfig.cmake -G ZIP -B build-release/cpack-out
 ```
 

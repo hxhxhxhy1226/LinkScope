@@ -75,7 +75,7 @@
   "capabilities": {},
   "limits": {},
   "session": { "expiresAtUs": "…" },
-  "server": { "name": "EmbeddedDebugTerminal", "version": "0.8.1" },
+  "server": { "name": "EmbeddedDebugTerminal", "version": "0.9.0" },
   "serverTimeUs": "…"
 }
 ```
@@ -110,14 +110,14 @@
 `capabilities` 描述当前版本提供的能力，页面据此显示或禁用入口：
 
 ```json
-{ "channelTypes": ["serial", "tcpClient", "tcpServer", "udp", "jlinkRtt"],
-  "rawSend": { "serial": true, "tcpClient": true, "tcpServer": true, "udp": true, "jlinkRtt": true },
-  "modbusRequests": { "serial": "rtu", "tcpClient": "tcp", "tcpServer": null, "udp": null, "jlinkRtt": null },
-  "modbusObserve": { "serial": "rtu", "tcpClient": "tcp", "tcpServer": "tcp", "udp": null, "jlinkRtt": null },
+{ "channelTypes": ["serial", "tcpClient", "tcpServer", "udp", "jlinkRtt", "canFd"],
+  "rawSend": { "serial": true, "tcpClient": true, "tcpServer": true, "udp": true, "jlinkRtt": true, "canFd": false },
+  "modbusRequests": { "serial": "rtu", "tcpClient": "tcp", "tcpServer": null, "udp": null, "jlinkRtt": null, "canFd": null },
+  "modbusObserve": { "serial": "rtu", "tcpClient": "tcp", "tcpServer": "tcp", "udp": null, "jlinkRtt": null, "canFd": null },
   "projectFiles": true,
   "broadcast": false, "slaveSimulation": false, "loopSend": true, "periodicPoll": false,
-  "autoReconnect": false, "scriptedWrite": false, "can": false, "jlinkRtt": true,
-  "waveform": true, "diskCapture": false }
+  "autoReconnect": false, "scriptedWrite": false, "can": true, "jlinkRtt": true,
+  "waveform": true, "diskCapture": true }
 ```
 
 > `loopSend: true`、`waveform: true` 表示页面已提供原始单条/多条定时循环与实时波形示波器；`periodicPoll: false` 仍表示不提供 Modbus 自动周期轮询，不应与原始指令循环混为一谈。
@@ -432,3 +432,17 @@ Cross-Origin-Resource-Policy: same-origin
 - 文件分包发送进度仅累计合法的本地 `bytesWritten` 下限；若遇 `null`/缺失/非法计数，界面保留已知下限并标注存在未知结果、停止后续分包且绝不补发；点击“停止”只阻止未来分包，不撤回已受理写入。
 - 波形示波器仅消费所选监听通道的 `rx` 事件，按 TCP `peerId` / UDP 来源地址端口隔离残帧（最多 128 个来源 LRU，FireWater 残行 8 KiB / JustFloat 68 B 候选 / CustomFrame ≤256 B，历史环 5000 点 × 16 通道）；暂停保持流边界同步但不入环，CSV 时间戳取自完成帧的 RX 事件 UTC 毫秒而非设备逐点采样时钟；底部快捷调参始终发往当前选中的发送通道/对端。
 - 状态同时用文字和图标表示，不只靠红绿颜色区分。
+
+## 14. CAN / CANFD 扩展接口（v0.9.0）
+
+- **设备扫描与波特率计算**：
+  - `GET /serial-ports` 在每条串口上附带 `isCanDevice`、`canModelCode`、`canChannelCount`、`canDeviceType`、`canDeviceIndex`。
+  - `GET /can-devices` 返回已连接 ZQWL 设备列表及 `zlgDll`（`<exeDir>/drivers/zlgcan.dll` 探测状态）。
+  - `POST /can/calc-baud` 支持按目标仲裁/数据波特率计算 60 MHz `BRP / TSEG1 / TSEG2 / SJW` 及 ZLG 16 进制寄存器字，也支持传 `{"customBaudString": "(60,XXXXXXXX,XXXXXXXX)"}` 反向解析。
+- **通道控制与调度（`/channels/{id}/can/*`）**：
+  - `POST /can/send`：发送单帧（`channelIndex`、`id`、`extended`、`remote`、`canfd`、`brs`、`txMode`、`dlc`、`dataHex`）。
+  - `POST /can/subchannel`、`POST /can/control`、`POST /can/filters`、`POST /can/repeater`：实时修改子通道参数、启停/全启/全停/复位、下发 14 组硬件掩码滤波器、切换双通道中继模式。
+  - `POST /can/tx-task/start` 与 `POST /can/tx-task/stop`：后端高精调度，支持 `mode: "single" | "group"`、`periodMs`（`0` 表示后端全速连发）、`repeatCount`（`-1` 持续或 `1..10000000`）、`idIncrement` / `dataIncrement` 及最多 200 条分组帧序列。
+  - `POST /can/capture/start` 与 `POST /can/capture/stop`：原生 C++ 流式实时存盘（`csv` UTF-8 BOM 或 `txt` 等宽对齐，可选 `maxFileSizeMb` 按 `_part002` 自动分卷；未传 `path` 时弹出 Windows 原生保存对话框）。
+  - `POST /can/detect-baud/start` 与 `POST /can/detect-baud/stop`：快速预设（15 仲裁 + 11 数据）或全范围 BRP 自动识别，结束后自动恢复原通道配置。
+- **新增 SSE 事件**：`can.frame`、`can.status`（每秒上报 fps、总线负载%、TEC/REC、总线状态及 `txTask` / `capture` / `detect` 运行态）、`can.error`、`can.txTask`、`can.capture`、`can.detect`。

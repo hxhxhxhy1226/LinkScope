@@ -302,7 +302,7 @@ const Json& capabilitiesJson() {
     "projectFiles": true,
     "broadcast": false, "slaveSimulation": false, "loopSend": true, "periodicPoll": false,
     "autoReconnect": false, "scriptedWrite": false, "can": true, "jlinkRtt": true,
-    "waveform": true, "diskCapture": false})");
+    "waveform": true, "diskCapture": true})");
   return caps;
 }
 

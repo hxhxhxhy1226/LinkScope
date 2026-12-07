@@ -8,7 +8,7 @@ class FakeElement {
   constructor(tag = 'div') {
     this.tagName = tag.toUpperCase();
     this.value = '';
-    this.textContent = '';
+    this._text = '';
     this.children = [];
     this.attributes = new Map();
     this.events = new Map();
@@ -38,6 +38,14 @@ class FakeElement {
     this.classes = new Set(String(v).split(/\s+/).filter(Boolean));
   }
   get className() { return this._className || ''; }
+  set textContent(v) {
+    this._text = v == null ? '' : String(v);
+    this.children = [];
+  }
+  get textContent() {
+    if (!this.children.length) return this._text;
+    return this._text + this.children.map((c) => (typeof c === 'object' && c !== null ? c.textContent : String(c))).join('');
+  }
   addEventListener(type, fn) {
     if (!this.events.has(type)) this.events.set(type, []);
     this.events.get(type).push(fn);
@@ -53,12 +61,15 @@ class FakeElement {
   getAttribute(key) { return this.attributes.get(key) ?? null; }
   removeAttribute(key) { this.attributes.delete(key); }
   replaceChildren(...nodes) {
+    this._text = '';
     this.children = [];
-    for (const n of nodes) this.append(n);
+    this.append(...nodes);
   }
-  append(node) {
-    if (node && node.tagName === '#FRAGMENT') this.children.push(...node.children);
-    else if (node !== null && node !== undefined && node !== false) this.children.push(node);
+  append(...nodes) {
+    for (const node of nodes) {
+      if (node && node.tagName === '#FRAGMENT') this.children.push(...node.children);
+      else if (node !== null && node !== undefined && node !== false) this.children.push(node);
+    }
   }
   remove() {}
   insertBefore(node, ref) {
@@ -216,6 +227,22 @@ await test('can-common pure helpers cover tables, DLC, ID/data math, merge key &
   const txt = canCommon.formatCanTxt(sampleRows, true);
   assert.match(txt, /^次数/);
   assert.match(txt, /0x123/);
+
+  // v0.9.0 Group Send & Error CSV helpers
+  const defGrp = canCommon.defaultCanGroupSend(true);
+  assert.equal(defGrp.items.length, 1);
+  const normGrp = canCommon.normalizeCanGroupSend({
+    periodMs: 0,
+    repeatCount: -1,
+    txMode: 2,
+    items: [{ enabled: true, channelIndex: 9, id: 0x100, extended: false, remote: false, canfd: true, brs: true, dlc: 4, dataHex: 'AA BB', delayMs: 5 }],
+  }, 2, true);
+  assert.equal(normGrp.periodMs, 0);
+  assert.equal(normGrp.items[0].channelIndex, 0);
+  assert.equal(normGrp.items[0].dataHex, 'AA BB 00 00');
+  const errCsv = canCommon.formatCanErrorCsv([{ seq: 1, timeText: '12:00:00.000', subChannel: 0, busState: 'busOff', txErrorCount: 255, rxErrorCount: 0, detail: 'Bus-Off' }]);
+  assert.ok(errCsv.startsWith('\uFEFF序号,时间,通道,总线状态,TEC,REC,说明'));
+  assert.match(errCsv, /总线关闭,255,0,Bus-Off/);
 });
 
 await test('channel-dialog scans ZQWL CAN devices, validates constraints and submits strict schema', async () => {
@@ -289,7 +316,7 @@ await test('can.js handles SSE frames, 6 filters, direction-isolated merge, TX i
     projectRevision: '2',
     capabilities: { can: true, rawSend: { canFd: false } },
     limits: { maxSendBytes: 1048576 },
-    server: { name: 'EmbeddedDebugTerminal', version: '0.8.4' },
+    server: { name: 'EmbeddedDebugTerminal', version: '0.9.0' },
     session: { expiresAtUs: '9999999999999' },
     serverTimeUs: '1000000',
     project: {
@@ -442,7 +469,7 @@ await test('can.js handles SSE frames, 6 filters, direction-isolated merge, TX i
   flushFrames();
   assert.equal(get('can-frame-list').children.length, 4);
 
-  // Cyclic TX with ID & data increment (count=2, period=5ms)
+  // Backend 0ms / cyclic TX routes through /can/tx-task/start
   get('can-tx-sub').value = '0';
   get('can-tx-proto').value = 'canfd';
   get('can-tx-fmt').value = 'standard';
@@ -450,36 +477,121 @@ await test('can.js handles SSE frames, 6 filters, direction-isolated merge, TX i
   get('can-tx-id').value = '0x100';
   get('can-tx-data').value = 'FF 00 00 00';
   get('can-tx-count').value = '2';
-  get('can-tx-period').value = '5';
+  get('can-tx-period').value = '0';
   get('can-tx-inc-id').checked = true;
   get('can-tx-inc-data').checked = true;
 
-  const txPayloads = [];
   apiResponses.push((path, body) => {
-    assert.equal(path, '/channels/can-1/can/send');
-    txPayloads.push(body);
-    return { body: { operation: { id: 'op-tx-1', state: 'succeeded' } } };
+    assert.equal(path, '/channels/can-1/can/tx-task/start');
+    assert.equal(body.mode, 'single');
+    assert.equal(body.periodMs, 0);
+    assert.equal(body.repeatCount, 2);
+    assert.equal(body.idIncrement, true);
+    assert.equal(body.dataIncrement, true);
+    assert.equal(body.frame.id, 0x100);
+    return { body: { txTask: { running: true, mode: 'single', sentFrames: '0', roundsCompleted: '0' } } };
   });
-  apiResponses.push((path, body) => {
-    assert.equal(path, '/channels/can-1/can/send');
-    txPayloads.push(body);
-    return { body: { operation: { id: 'op-tx-2', state: 'succeeded' } } };
-  });
-
   await get('can-tx-send').click();
-  assert.equal(txPayloads.length, 2);
-  assert.equal(txPayloads[0].id, 0x100);
-  assert.equal(txPayloads[0].dataHex, 'FF 00 00 00');
-  assert.equal(txPayloads[1].id, 0x101);
-  assert.equal(txPayloads[1].dataHex, '00 01 00 00');
-  assert.equal(get('can-tx-id').value, '0x102');
-  assert.equal(get('can-tx-data').value, '01 01 00 00');
-  stopCanTx();
+  applyEvent({ type: 'can.txTask', channelId: 'can-1', running: false, mode: 'single', sentFrames: '2', roundsCompleted: '2', lastError: null });
+  flushFrames();
+  assert.equal(get('can-tx-sent-stat').textContent, '已发送 2 帧');
 
-  // Error event increments channelErrors
+  // Group Send tab: add row, export, save project & start/stop
+  get('can-tab-group').checked = true;
+  await get('can-tab-group').fire('change');
+  flushFrames();
+  assert.equal(get('can-grp-pane').hidden, false);
+  await get('can-grp-add').click();
+  assert.equal(get('can-grp-rows').children.length, 2);
+  await get('can-grp-export').click();
+  assert.match(lastDownload, /edt\.canGroupSend\.v1/);
+
+  apiResponses.push((path, body) => {
+    assert.equal(path, '/channels/can-1/can/tx-task/start');
+    assert.equal(body.mode, 'group');
+    assert.equal(body.items.length, 2);
+    return { body: { txTask: { running: true, mode: 'group', sentFrames: '0', roundsCompleted: '0' } } };
+  });
+  await get('can-grp-start').click();
+  apiResponses.push((path) => {
+    assert.equal(path, '/channels/can-1/can/tx-task/stop');
+    return { body: { txTask: { running: false, mode: 'group', sentFrames: '2', roundsCompleted: '1' } } };
+  });
+  await stopCanTx();
+
+  // Bus Utilization toggle & clear + Error event log & modal + Repeater + Real-time Capture + Baudrate Detect
+  await get('can-btn-load').click();
+  flushFrames();
+  assert.equal(get('can-load-panel').hidden, false);
+  applyEvent({
+    type: 'can.status',
+    channelId: 'can-1',
+    channelCount: 2,
+    subChannels: [
+      { index: 0, open: true, busState: 'normal', txRateFps: 100, rxRateFps: 50, txErrorCount: 0, rxErrorCount: 0, busLoadPct: 37.5 },
+      { index: 1, open: true, busState: 'normal', txRateFps: 0, rxRateFps: 0, txErrorCount: 0, rxErrorCount: 0, busLoadPct: 0 },
+    ],
+  });
+  flushFrames();
+  assert.match(get('can-load-legend').children[0].textContent, /37\.5%/);
+  await get('can-load-clear').click();
+
   assert.equal(channelErrors('can-1'), 0);
   applyEvent({ type: 'can.error', channelId: 'can-1', subChannel: 0, busState: 'passive', txErrorCount: 128, rxErrorCount: 0 });
+  flushFrames();
   assert.equal(channelErrors('can-1'), 1);
+  assert.equal(get('can-err-badge').hidden, false);
+  await get('can-btn-errors').click();
+  assert.equal(get('dlg-can-errors').open, true);
+  assert.equal(get('can-err-rows').children.length, 1);
+  await get('can-err-exp').click();
+  assert.match(lastDownload, /错误被动/);
+  await get('can-err-close').click();
+
+  // Real-time Capture dialog
+  await get('can-btn-capture').click();
+  assert.equal(get('dlg-can-capture').open, true);
+  get('can-cap-fmt').value = 'csv';
+  get('can-cap-split').value = '0';
+  apiResponses.push((path, body) => {
+    assert.equal(path, '/channels/can-1/can/capture/start');
+    assert.equal(body.format, 'csv');
+    return { body: { cancelled: false, capture: { active: true, path: 'C:\\tmp\\cap.csv', savedFrames: '3', savedBytes: '200' } } };
+  });
+  await get('form-can-capture').fire('submit');
+  assert.equal(get('dlg-can-capture').open, false);
+
+  // Baudrate Auto-Detection dialog + 1-click apply
+  await get('can-btn-detect').click();
+  assert.equal(get('dlg-can-detect').open, true);
+  get('can-det-mode').value = 'quick';
+  get('can-det-dwell').value = '350';
+  apiResponses.push((path, body) => {
+    assert.equal(path, '/channels/can-1/can/detect-baud/start');
+    assert.equal(body.mode, 'quick');
+    return { body: { detect: { running: true, phase: 'arb', currentIndex: 1, totalSteps: 15, currentLabel: '500 kbps', matches: [] } } };
+  });
+  await get('form-can-detect').fire('submit');
+  applyEvent({
+    type: 'can.detect',
+    channelId: 'can-1',
+    subChannel: 0,
+    running: false,
+    done: true,
+    matched: true,
+    matches: [{ label: '500k / 2M', protocol: 'canfd', arbBaud: 500000, dataBaud: 2000000, customBaud: false }],
+  });
+  assert.equal(get('can-det-results').children.length, 1);
+  await get('can-det-close').click();
+
+  // Repeater mode change
+  apiResponses.push((path, body) => {
+    assert.equal(path, '/channels/can-1/can/repeater');
+    assert.equal(body.mode, 'bidirectional');
+    return { body: { operation: { id: 'op-rep-1', state: 'succeeded' } } };
+  });
+  get('can-repeater').value = 'bidirectional';
+  await get('can-repeater').fire('change');
 
   // 14-group hardware filter modal
   await get('can-btn-filters').click();

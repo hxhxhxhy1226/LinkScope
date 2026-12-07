@@ -9,8 +9,11 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -68,6 +71,8 @@ struct VirtualZqwlFirmwareState {
   std::vector<zqwl::ConfigPacket> receivedConfigs;
   std::vector<zqwl::CanFrame> receivedTxFrames;
   std::vector<std::array<uint8_t, 22>> rawConfigWrites;
+  std::optional<uint8_t> autoReplyOnBaudCode;
+  uint64_t autoReplyInjectedCount = 0;
 
   void pushToHost(const uint8_t* data, size_t len) {
     {
@@ -198,6 +203,25 @@ class VirtualZqwlStream final : public hal::CanByteStream {
             st_->channels[ch].customBaud = p.config.payload[1] != 0;
             st_->channels[ch].baudCode = p.config.payload[2];
             st_->channels[ch].filterMasterEnable = p.config.payload[13] != 0;
+            if (st_->autoReplyOnBaudCode && st_->channels[ch].baudCode == *st_->autoReplyOnBaudCode) {
+              zqwl::CanFrame f;
+              f.channel = ch;
+              f.id = 0x321;
+              f.format = zqwl::FrameFormat::Standard;
+              f.type = zqwl::FrameType::Data;
+              f.protocol = zqwl::Protocol::CanFd;
+              f.brs = true;
+              f.dlc = 4;
+              f.data[0] = 0xAA;
+              f.data[1] = 0xBB;
+              f.data[2] = 0xCC;
+              f.data[3] = 0xDD;
+              std::vector<uint8_t> wire;
+              if (zqwl::encodeCanFrame(f, wire, nullptr)) {
+                st_->rxQueue.insert(st_->rxQueue.end(), wire.begin(), wire.end());
+                ++st_->autoReplyInjectedCount;
+              }
+            }
           }
           std::memcpy(&reply[4], p.config.payload.data(), 16);
         } else if (p.config.cmd == 0x43 && p.config.rw == 0x57) {
@@ -640,11 +664,293 @@ EDT_TEST(http_api_canfd_endpoints_and_calc_baud) {
                           Json{{"action", "reset"}}.dump(), "application/json");
   CHECK(ctrlRes && ctrlRes->status == 200);
 
+  // Verify snapshot capabilities include diskCapture=true and new Stage 3/4 endpoints respond properly
+  auto snapRes = cli.Get("/api/v1/snapshot", authHdrs);
+  CHECK(snapRes && snapRes->status == 200);
+  CHECK_EQ(Json::parse(snapRes->body).at("capabilities").at("diskCapture"), Json(true));
+
+  auto startTxRes = cli.Post(
+      ("/api/v1/channels/" + chId + "/can/tx-task/start").c_str(), authHdrs,
+      Json{{"mode", "single"},
+           {"periodMs", 0},
+           {"repeatCount", 3},
+           {"frame", {{"channelIndex", 0}, {"id", 0x200}, {"dlc", 2}, {"dataHex", "11 22"}}}}
+          .dump(),
+      "application/json");
+  CHECK(startTxRes && startTxRes->status == 200);
+  auto stopTxRes = cli.Post(("/api/v1/channels/" + chId + "/can/tx-task/stop").c_str(), authHdrs, "",
+                            "application/json");
+  CHECK(stopTxRes && stopTxRes->status == 200);
+
+  const std::filesystem::path httpCapPath =
+      std::filesystem::temp_directory_path() / "edt_http_can_capture_test.csv";
+  std::error_code ec;
+  std::filesystem::remove(httpCapPath, ec);
+  auto capStartRes = cli.Post(
+      ("/api/v1/channels/" + chId + "/can/capture/start").c_str(), authHdrs,
+      Json{{"format", "csv"}, {"maxFileSizeMb", 1}, {"path", httpCapPath.u8string()}}.dump(),
+      "application/json");
+  CHECK(capStartRes && capStartRes->status == 200);
+  auto capStopRes = cli.Post(("/api/v1/channels/" + chId + "/can/capture/stop").c_str(), authHdrs, "",
+                             "application/json");
+  CHECK(capStopRes && capStopRes->status == 200);
+  std::filesystem::remove(httpCapPath, ec);
+
+  auto detStartRes = cli.Post(
+      ("/api/v1/channels/" + chId + "/can/detect-baud/start").c_str(), authHdrs,
+      Json{{"subChannel", 0}, {"mode", "quick"}, {"detectCanFd", false}, {"dwellMs", 100}}.dump(),
+      "application/json");
+  CHECK(detStartRes && detStartRes->status == 200);
+  auto detStopRes = cli.Post(("/api/v1/channels/" + chId + "/can/detect-baud/stop").c_str(), authHdrs,
+                             "", "application/json");
+  CHECK(detStopRes && detStopRes->status == 200);
+
   auto closeRes = cli.Post(("/api/v1/channels/" + chId + "/close").c_str(), authHdrs, "", "application/json");
   CHECK(closeRes && closeRes->status == 200);
 
   eng.shutdown();
   svr.stop();
+}
+
+EDT_TEST(engine_canfd_tx_scheduler_zero_ms_and_group_send) {
+  auto fw = std::make_shared<VirtualZqwlFirmwareState>();
+  engine::Options opt;
+  opt.transportFactory = [fw](const project::Channel& ch, std::atomic<uint64_t>*)
+      -> std::unique_ptr<hal::Transport> {
+    return hal::makeNativeZqwlCanTransport(std::get<project::CanFdSettings>(ch.settings),
+                                           std::make_unique<VirtualZqwlStream>(fw));
+  };
+  engine::Engine eng(std::move(opt));
+  Json def = make2ChCanChannelDef();
+  def["expectedRevision"] = "1";
+  const ApiResult created = eng.createChannel(def);
+  CHECK_EQ(created.status, 201);
+  const std::string chId = created.body.at("channel").at("id").get<std::string>();
+  CHECK_EQ(eng.openChannel(chId).status, 200);
+
+  uint64_t evCursor = 0;
+  std::vector<Json> evBag;
+
+  // 1. 0 ms full-speed single TX with ID & data increment (5 frames)
+  const ApiResult singleStart = eng.canStartTxTask(
+      chId, Json{{"mode", "single"},
+                 {"periodMs", 0},
+                 {"repeatCount", 5},
+                 {"idIncrement", true},
+                 {"dataIncrement", true},
+                 {"frame",
+                  {{"channelIndex", 0},
+                   {"id", 0x100},
+                   {"canfd", true},
+                   {"brs", true},
+                   {"dlc", 4},
+                   {"dataHex", "FF 00 00 00"}}}});
+  CHECK_EQ(singleStart.status, 200);
+  CHECK(waitForCondition(eng.hub(), evCursor, evBag, [&](const std::vector<Json>& events) {
+    for (const auto& e : events) {
+      if (e.at("type") == "can.txTask" && e.at("channelId") == chId && e.at("running") == Json(false) &&
+          e.at("sentFrames") == Json("5"))
+        return true;
+    }
+    return false;
+  }));
+  {
+    std::lock_guard<std::mutex> lock(fw->mu);
+    CHECK_EQ(fw->receivedTxFrames.size(), size_t(5));
+    CHECK_EQ(fw->receivedTxFrames[0].id, 0x100u);
+    CHECK_EQ(fw->receivedTxFrames[4].id, 0x104u);
+    CHECK_EQ(fw->receivedTxFrames[1].data[0], 0x00u);
+    CHECK_EQ(fw->receivedTxFrames[1].data[1], 0x01u);
+    fw->receivedTxFrames.clear();
+  }
+
+  // 2. Group send with 2 enabled items + 1 disabled item, repeatCount = 2 -> 4 frames
+  const ApiResult grpStart = eng.canStartTxTask(
+      chId,
+      Json{{"mode", "group"},
+           {"periodMs", 5},
+           {"repeatCount", 2},
+           {"items",
+            Json::array({
+                {{"enabled", true}, {"channelIndex", 0}, {"id", 0x201}, {"dlc", 2}, {"dataHex", "01 02"}, {"delayMs", 2}},
+                {{"enabled", false}, {"channelIndex", 0}, {"id", 0x799}, {"dlc", 1}, {"dataHex", "EE"}, {"delayMs", 0}},
+                {{"enabled", true}, {"channelIndex", 1}, {"id", 0x202}, {"dlc", 2}, {"dataHex", "03 04"}, {"delayMs", 0}},
+            })}});
+  CHECK_EQ(grpStart.status, 200);
+  CHECK(waitForCondition(eng.hub(), evCursor, evBag, [&](const std::vector<Json>& events) {
+    for (const auto& e : events) {
+      if (e.at("type") == "can.txTask" && e.at("channelId") == chId && e.at("running") == Json(false) &&
+          e.at("sentFrames") == Json("4"))
+        return true;
+    }
+    return false;
+  }));
+  {
+    std::lock_guard<std::mutex> lock(fw->mu);
+    CHECK_EQ(fw->receivedTxFrames.size(), size_t(4));
+    CHECK_EQ(fw->receivedTxFrames[0].id, 0x201u);
+    CHECK_EQ(fw->receivedTxFrames[1].id, 0x202u);
+  }
+
+  // 3. Continuous group send stopped cleanly
+  const ApiResult contStart = eng.canStartTxTask(
+      chId, Json{{"mode", "group"},
+                 {"periodMs", 5},
+                 {"repeatCount", -1},
+                 {"items",
+                  Json::array({{{"enabled", true}, {"channelIndex", 0}, {"id", 0x300}, {"dlc", 1}, {"dataHex", "AA"}, {"delayMs", 0}}})}});
+  CHECK_EQ(contStart.status, 200);
+  const ApiResult stopped = eng.canStopTxTask(chId);
+  CHECK_EQ(stopped.status, 200);
+  CHECK_EQ(stopped.body.at("txTask").at("running"), Json(false));
+
+  CHECK_EQ(eng.closeChannel(chId).status, 200);
+  eng.shutdown();
+}
+
+EDT_TEST(engine_canfd_realtime_disk_capture_csv_and_txt) {
+  auto fw = std::make_shared<VirtualZqwlFirmwareState>();
+  engine::Options opt;
+  opt.transportFactory = [fw](const project::Channel& ch, std::atomic<uint64_t>*)
+      -> std::unique_ptr<hal::Transport> {
+    return hal::makeNativeZqwlCanTransport(std::get<project::CanFdSettings>(ch.settings),
+                                           std::make_unique<VirtualZqwlStream>(fw));
+  };
+  engine::Engine eng(std::move(opt));
+  Json def = make2ChCanChannelDef();
+  def["expectedRevision"] = "1";
+  const ApiResult created = eng.createChannel(def);
+  CHECK_EQ(created.status, 201);
+  const std::string chId = created.body.at("channel").at("id").get<std::string>();
+  CHECK_EQ(eng.openChannel(chId).status, 200);
+
+  const std::filesystem::path csvPath =
+      std::filesystem::temp_directory_path() / "edt_can_capture_unit_test.csv";
+  const std::filesystem::path txtPath =
+      std::filesystem::temp_directory_path() / "edt_can_capture_unit_test.txt";
+  std::error_code ec;
+  std::filesystem::remove(csvPath, ec);
+  std::filesystem::remove(txtPath, ec);
+
+  CHECK_EQ(eng.canStartCapture(chId, Json{{"format", "csv"}, {"maxFileSizeMb", 10}, {"path", csvPath.u8string()}}).status,
+           200);
+  uint64_t evCursor = 0;
+  std::vector<Json> evBag;
+  zqwl::CanFrame rxF;
+  rxF.channel = 0;
+  rxF.id = 0x1AB;
+  rxF.protocol = zqwl::Protocol::CanFd;
+  rxF.brs = true;
+  rxF.dlc = 4;
+  rxF.data = {0xDE, 0xAD, 0xBE, 0xEF};
+  fw->injectRxFrame(rxF);
+  CHECK(waitForCondition(eng.hub(), evCursor, evBag, [&](const std::vector<Json>& events) {
+    for (const auto& e : events) {
+      if (e.at("type") == "can.frame" && e.at("channelId") == chId && e.at("id") == Json(0x1AB))
+        return true;
+    }
+    return false;
+  }));
+  CHECK_EQ(eng.sendCanFrame(chId, Json{{"channelIndex", 0}, {"id", 0x2CD}, {"dlc", 2}, {"dataHex", "12 34"}}).status,
+           200);
+  const ApiResult stopCsv = eng.canStopCapture(chId);
+  CHECK_EQ(stopCsv.status, 200);
+  CHECK_EQ(stopCsv.body.at("capture").at("active"), Json(false));
+  CHECK_EQ(stopCsv.body.at("capture").at("savedFrames"), Json("2"));
+
+  {
+    std::ifstream ifs(csvPath, std::ios::binary);
+    CHECK(ifs.good());
+    const std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    CHECK(content.rfind("\xEF\xBB\xBF", 0) == 0);
+    CHECK(content.find("0x1AB") != std::string::npos);
+    CHECK(content.find("0x2CD") != std::string::npos);
+  }
+  std::filesystem::remove(csvPath, ec);
+
+  // TXT capture smoke check
+  CHECK_EQ(eng.canStartCapture(chId, Json{{"format", "txt"}, {"path", txtPath.u8string()}}).status, 200);
+  rxF.id = 0x555;
+  fw->injectRxFrame(rxF);
+  CHECK(waitForCondition(eng.hub(), evCursor, evBag, [&](const std::vector<Json>& events) {
+    for (const auto& e : events) {
+      if (e.at("type") == "can.frame" && e.at("channelId") == chId && e.at("id") == Json(0x555))
+        return true;
+    }
+    return false;
+  }));
+  const ApiResult stopTxt = eng.canStopCapture(chId);
+  CHECK_EQ(stopTxt.status, 200);
+  {
+    std::ifstream ifs(txtPath, std::ios::binary);
+    CHECK(ifs.good());
+    const std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    CHECK(content.find("0x555") != std::string::npos);
+  }
+  std::filesystem::remove(txtPath, ec);
+
+  CHECK_EQ(eng.closeChannel(chId).status, 200);
+  eng.shutdown();
+}
+
+EDT_TEST(engine_canfd_baudrate_auto_detection_quick_and_cancel) {
+  auto fw = std::make_shared<VirtualZqwlFirmwareState>();
+  // 500 kbps arb (code 2) / 2 Mbps data (code 2) => 0x22
+  fw->autoReplyOnBaudCode = 0x22;
+  engine::Options opt;
+  opt.transportFactory = [fw](const project::Channel& ch, std::atomic<uint64_t>*)
+      -> std::unique_ptr<hal::Transport> {
+    return hal::makeNativeZqwlCanTransport(std::get<project::CanFdSettings>(ch.settings),
+                                           std::make_unique<VirtualZqwlStream>(fw));
+  };
+  engine::Engine eng(std::move(opt));
+  Json def = make2ChCanChannelDef();
+  def["expectedRevision"] = "1";
+  const ApiResult created = eng.createChannel(def);
+  CHECK_EQ(created.status, 201);
+  const std::string chId = created.body.at("channel").at("id").get<std::string>();
+  CHECK_EQ(eng.openChannel(chId).status, 200);
+
+  uint64_t evCursor = 0;
+  std::vector<Json> evBag;
+  const ApiResult detStart = eng.canStartBaudDetect(
+      chId, Json{{"subChannel", 0}, {"mode", "quick"}, {"detectCanFd", true}, {"dwellMs", 120}});
+  CHECK_EQ(detStart.status, 200);
+  CHECK(waitForCondition(eng.hub(), evCursor, evBag, [&](const std::vector<Json>& events) {
+    for (const auto& e : events) {
+      if (e.at("type") == "can.detect" && e.at("channelId") == chId && e.at("running") == Json(false) &&
+          e.at("done") == Json(true))
+        return true;
+    }
+    return false;
+  }));
+  bool found500k = false;
+  for (const auto& e : evBag) {
+    if (e.at("type") == "can.detect" && e.at("done") == Json(true) && e.at("matched") == Json(true)) {
+      const auto& matches = e.at("matches");
+      if (!matches.empty() && matches[0].at("arbBaud") == Json(500000) &&
+          matches[0].at("dataBaud") == Json(2000000)) {
+        found500k = true;
+      }
+    }
+  }
+  CHECK(found500k);
+
+  // Full BRP scan cancellation test (no reply injected)
+  {
+    std::lock_guard<std::mutex> lock(fw->mu);
+    fw->autoReplyOnBaudCode.reset();
+  }
+  const ApiResult fullStart = eng.canStartBaudDetect(
+      chId, Json{{"subChannel", 0}, {"mode", "full"}, {"brpMin", 1}, {"brpMax", 8}, {"dwellMs", 150}});
+  CHECK_EQ(fullStart.status, 200);
+  const ApiResult stopped = eng.canStopBaudDetect(chId);
+  CHECK_EQ(stopped.status, 200);
+  CHECK_EQ(stopped.body.at("detect").at("running"), Json(false));
+  CHECK_EQ(stopped.body.at("detect").at("cancelled"), Json(true));
+
+  CHECK_EQ(eng.closeChannel(chId).status, 200);
+  eng.shutdown();
 }
 
 EDT_TEST_MAIN()
