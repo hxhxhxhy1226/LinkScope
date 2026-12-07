@@ -211,7 +211,10 @@ class Done {
 
 class ZlgCanDllTransport final : public CanTransport {
  public:
-  explicit ZlgCanDllTransport(project::CanFdSettings settings) : settings_(std::move(settings)) {
+  explicit ZlgCanDllTransport(project::CanFdSettings settings,
+                              std::string searchDirOverride = {})
+      : settings_(std::move(settings)),
+        searchDirOverride_(std::move(searchDirOverride)) {
     status_.channelCount = settings_.channelCount;
     for (uint8_t i = 0; i < 4; ++i) {
       status_.channels[i].index = i;
@@ -257,6 +260,7 @@ class ZlgCanDllTransport final : public CanTransport {
   void forwardRepeater(const zqwl::CanFrame& rxFrame, int64_t monoNow);
 
   project::CanFdSettings settings_;
+  std::string searchDirOverride_;
   std::unique_ptr<ZlgApi> api_;
   ZlgHandle devHandle_ = kInvalidZlgHandle;
   std::array<ZlgHandle, 4> chHandles_{};
@@ -334,6 +338,11 @@ std::optional<Error> ZlgCanDllTransport::initAndStartSubChannel(
     }
   }
 
+  // Vendor DLL manual V1.04 §4 lists initenal_resistance before ZCAN_InitCAN, while some examples
+  // also set it afterward; applying both keeps termination resistor behavior consistent.
+  api_->setValue(devHandle_, (prefix + "initenal_resistance").c_str(),
+                 cfg.resistanceEnabled ? "1" : "0");
+
   ZlgChannelInitConfig initCfg{};
   initCfg.canType = cfg.protocol == "canfd" ? kTypeCanFd : kTypeCan;
   if (initCfg.canType == kTypeCanFd) {
@@ -369,10 +378,9 @@ std::optional<Error> ZlgCanDllTransport::open(const std::atomic<bool>& cancel, E
   if (cancel.load() || stop_.load()) return Error{"cancelled", "已取消"};
   if (opened_ || shutDown_) return Error{"io_error", "CAN 设备已打开或已关闭"};
 
-  const ZlgDllStatus dll = probeZlgCanDll();
+  const ZlgDllStatus dll = probeZlgCanDll(searchDirOverride_);
   if (!dll.available) {
-    return Error{"zlg_dll_not_found",
-                 "未找到 64 位 zlgcan.dll（请放入程序目录 drivers\\zlgcan.dll），或切换为原生串口协议模式"};
+    return Error{"zlg_dll_not_found", "未找到 64 位 zlgcan.dll"};
   }
 
   auto api = std::make_unique<ZlgApi>();
@@ -410,11 +418,22 @@ std::optional<Error> ZlgCanDllTransport::open(const std::atomic<bool>& cancel, E
   ZlgDeviceInfo devInfo{};
   if (api_->getDeviceInf(devHandle_, &devInfo) == static_cast<long>(kZlgStatusOk)) {
     std::lock_guard<std::mutex> lock(mu_);
-    hwInfo_.model = trimCString(devInfo.hwType, sizeof(devInfo.hwType));
+    // ZQWL DLL manual V1.04 §3.3 packs ASCII model/fw/boot inside str_hw_Type[0..19].
+    const std::string fwSlice = trimCString(devInfo.hwType + 12, 4);
+    const std::string bootSlice = trimCString(devInfo.hwType + 16, 4);
+    if (!fwSlice.empty() || !bootSlice.empty()) {
+      hwInfo_.model = trimCString(devInfo.hwType, 12);
+      hwInfo_.firmwareVersion = fwSlice;
+      hwInfo_.bootVersion = bootSlice;
+    } else {
+      hwInfo_.model = trimCString(devInfo.hwType, sizeof(devInfo.hwType));
+    }
+    if (hwInfo_.firmwareVersion.empty() && devInfo.fwVersion != 0) {
+      char ver[16];
+      std::snprintf(ver, sizeof(ver), "V%u.%02u", devInfo.fwVersion >> 8, devInfo.fwVersion & 0xFF);
+      hwInfo_.firmwareVersion = ver;
+    }
     hwInfo_.serialNumber = hexSerial(devInfo.serialNum, 8);
-    char ver[16];
-    std::snprintf(ver, sizeof(ver), "V%u.%02u", devInfo.fwVersion >> 8, devInfo.fwVersion & 0xFF);
-    hwInfo_.firmwareVersion = ver;
   }
 
   for (uint8_t ch = 0; ch < settings_.channelCount && ch < 4; ++ch) {
@@ -725,8 +744,10 @@ bool ZlgCanDllTransport::shutdown(int timeoutMs) {
 
 }  // namespace
 
-ZlgDllStatus probeZlgCanDll() {
-  const std::wstring dir = exeDirectoryW();
+ZlgDllStatus probeZlgCanDll(std::string_view searchDirOverride) {
+  const std::wstring dir = searchDirOverride.empty()
+                               ? exeDirectoryW()
+                               : edt::str::widen(std::string(searchDirOverride));
   if (dir.empty()) {
     return ZlgDllStatus{false, "", "无法定位程序目录，不能搜索 zlgcan.dll"};
   }
@@ -742,8 +763,9 @@ ZlgDllStatus probeZlgCanDll() {
                       "未在程序目录或 drivers\\zlgcan.dll 下找到 64 位 zlgcan.dll（原生串口协议模式无需该文件）"};
 }
 
-std::unique_ptr<CanTransport> makeZlgCanDllTransport(const project::CanFdSettings& settings) {
-  return std::make_unique<ZlgCanDllTransport>(settings);
+std::unique_ptr<CanTransport> makeZlgCanDllTransport(const project::CanFdSettings& settings,
+                                                     std::string searchDirOverride) {
+  return std::make_unique<ZlgCanDllTransport>(settings, std::move(searchDirOverride));
 }
 
 }  // namespace edt::hal

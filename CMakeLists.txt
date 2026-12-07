@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(EmbeddedDebugTerminal VERSION 0.8.3 LANGUAGES CXX)
+project(EmbeddedDebugTerminal VERSION 0.8.4 LANGUAGES CXX)
 
 if(NOT WIN32)
   message(FATAL_ERROR "EmbeddedDebugTerminal targets Windows 10/11 only.")
@@ -93,6 +93,9 @@ if(EDT_APP_SOURCES)
             $<TARGET_FILE_DIR:EmbeddedDebugTerminal>/licenses/cpp-httplib-LICENSE.txt
     COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_SOURCE_DIR}/third_party/nlohmann/LICENSE.MIT
             $<TARGET_FILE_DIR:EmbeddedDebugTerminal>/licenses/nlohmann-json-LICENSE.txt
+    COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:EmbeddedDebugTerminal>/drivers
+    COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_SOURCE_DIR}/third_party/zqwl/x64/zlgcan.dll
+            $<TARGET_FILE_DIR:EmbeddedDebugTerminal>/drivers/zlgcan.dll
     VERBATIM)
   add_dependencies(edt_web_assets EmbeddedDebugTerminal)
 
@@ -107,6 +110,8 @@ if(EDT_APP_SOURCES)
           DESTINATION licenses RENAME cpp-httplib-LICENSE.txt)
   install(FILES ${CMAKE_SOURCE_DIR}/third_party/nlohmann/LICENSE.MIT
           DESTINATION licenses RENAME nlohmann-json-LICENSE.txt)
+  install(FILES ${CMAKE_SOURCE_DIR}/third_party/zqwl/x64/zlgcan.dll
+          DESTINATION drivers)
   install(FILES ${CMAKE_SOURCE_DIR}/README.md DESTINATION .)
   install(FILES ${CMAKE_SOURCE_DIR}/docs/GETTING_STARTED.md
                 ${CMAKE_SOURCE_DIR}/docs/ARCHITECTURE.md

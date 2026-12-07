@@ -289,7 +289,7 @@ await test('can.js handles SSE frames, 6 filters, direction-isolated merge, TX i
     projectRevision: '2',
     capabilities: { can: true, rawSend: { canFd: false } },
     limits: { maxSendBytes: 1048576 },
-    server: { name: 'EmbeddedDebugTerminal', version: '0.8.3' },
+    server: { name: 'EmbeddedDebugTerminal', version: '0.8.4' },
     session: { expiresAtUs: '9999999999999' },
     serverTimeUs: '1000000',
     project: {
@@ -324,6 +324,8 @@ await test('can.js handles SSE frames, 6 filters, direction-isolated merge, TX i
   S.sync = 'ready';
   select('can-1');
   flushFrames();
+  assert.equal(get('can-tx-sub').value, '0');
+  assert.equal(get('can-flt-sub').value, '');
 
   // Live channel.state -> running with can metadata
   applyEvent({

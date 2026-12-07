@@ -9,7 +9,7 @@
 Windows C++17 原生服务独占底层硬件通信，系统浏览器提供零外部依赖的离线工作台。<br>
 点击左侧通道即刻直切接收页面，RTT 日志五色分级高亮，收发每一字节真实可核。
 
-![version](https://img.shields.io/badge/version-0.8.3-0969da)
+![version](https://img.shields.io/badge/version-0.8.4-0969da)
 ![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0969da)
 ![Backend](https://img.shields.io/badge/C%2B%2B17-Native%20Win32-1a7f37)
 ![Channels](https://img.shields.io/badge/Serial%20%C2%B7%20RTT-TCP%20%C2%B7%20UDP%20%C2%B7%20Modbus%20%C2%B7%20CANFD-0969da)
@@ -49,7 +49,7 @@ LinkScope 面向**嵌入式固件开发与现场多协议联调**，由 Windows 
 
 ### 1. 直接运行便携版
 
-完整解压 `EmbeddedDebugTerminal-0.8.3-win64.zip`（保持 `EmbeddedDebugTerminal.exe`、`web/` 与 `licenses/` 相对目录不变），双击运行 `EmbeddedDebugTerminal.exe` 即可自动在默认浏览器打开调试工作台；右下角系统托盘图标支持随时重新打开页面或安全退出服务。运行时无需安装 Qt、Electron、Node.js 或额外运行库。
+完整解压 `EmbeddedDebugTerminal-0.8.4-win64.zip`（保持 `EmbeddedDebugTerminal.exe`、`web/`、`drivers/` 与 `licenses/` 相对目录不变），双击运行 `EmbeddedDebugTerminal.exe` 即可自动在默认浏览器打开调试工作台；右下角系统托盘图标支持随时重新打开页面或安全退出服务。运行时无需安装 Qt、Electron、Node.js 或额外运行库。
 
 ### 2. 从源码构建与验证
 
@@ -67,7 +67,7 @@ ctest --test-dir build-release --output-on-failure --no-tests=error --parallel 3
 node --test tests/test_web.mjs tests/test_file_send.mjs tests/test_waveform.mjs tests/test_send_workflow.mjs tests/test_canfd.mjs
 
 # 4. 安装便携目录并生成发布压缩包
-cmake --install build-release --prefix release/EmbeddedDebugTerminal-0.8.3-win64
+cmake --install build-release --prefix release/EmbeddedDebugTerminal-0.8.4-win64
 cpack --config build-release/CPackConfig.cmake -G ZIP -B build-release/cpack-out
 ```
 

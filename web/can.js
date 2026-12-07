@@ -237,6 +237,7 @@ function renderHeaderAndCards(ch, rt, st) {
   if (editBtn) editBtn.disabled = state !== 'stopped' || !!lock || posting;
 
   const count = Number(s.channelCount || 1);
+  const isValidSub = (v) => v !== '' && /^\d+$/.test(v) && Number(v) < count;
   const subSel = $('can-flt-sub');
   if (subSel && subSel.dataset.count !== String(count)) {
     const prev = subSel.value;
@@ -245,7 +246,7 @@ function renderHeaderAndCards(ch, rt, st) {
       ...Array.from({ length: count }, (_, i) => option(String(i), `CAN${i}`)),
     );
     subSel.dataset.count = String(count);
-    subSel.value = Number(prev) < count ? prev : '';
+    subSel.value = isValidSub(prev) ? prev : '';
     filter.sub = subSel.value;
   }
 
@@ -254,7 +255,7 @@ function renderHeaderAndCards(ch, rt, st) {
     const prev = txSub.value;
     txSub.replaceChildren(...Array.from({ length: count }, (_, i) => option(String(i), `CAN${i}`)));
     txSub.dataset.count = String(count);
-    txSub.value = Number(prev) < count ? prev : '0';
+    txSub.value = isValidSub(prev) ? prev : '0';
   }
 
   const cards = $('can-sub-cards');

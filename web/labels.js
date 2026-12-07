@@ -130,7 +130,7 @@ export const NEXT_STEP = {
   address_in_use: '本地地址已被占用：换一个端口或关闭占用程序。',
   address_not_available: '本机没有该地址：编辑通道修改本地地址。',
   close_timeout: '关闭超时：再次点“关闭”清理状态。',
-  zlg_dll_not_found: '未找到 64 位 zlgcan.dll：将 zlgcan.dll 放入程序目录 drivers 文件夹，或编辑通道改用原生串口协议模式。',
+  zlg_dll_not_found: '请确认程序目录 drivers/zlgcan.dll 完整，或编辑通道改用原生串口协议模式。',
   zlg_dll_load_failed: 'zlgcan.dll 加载失败：确认其为 64 位版本且依赖完整，或切换原生串口协议模式。',
 };
 

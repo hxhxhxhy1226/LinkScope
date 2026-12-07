@@ -521,12 +521,17 @@ EDT_TEST(engine_canfd_lifecycle_send_receive_filters_repeater_and_errors) {
 }
 
 EDT_TEST(engine_canfd_device_lost_and_missing_zlgcan_dll) {
+  CHECK(!hal::probeZlgCanDll("__edt_missing_zlg_dir__").available);
+  const auto bundled = hal::probeZlgCanDll();
+  CHECK(bundled.available);
+  CHECK(bundled.path.find("zlgcan.dll") != std::string::npos);
+
   auto fw = std::make_shared<VirtualZqwlFirmwareState>();
   engine::Options opt;
   opt.transportFactory = [fw](const project::Channel& ch, std::atomic<uint64_t>*)
       -> std::unique_ptr<hal::Transport> {
     const auto& s = std::get<project::CanFdSettings>(ch.settings);
-    if (s.driverMode == "zlgcan") return hal::makeZlgCanDllTransport(s);
+    if (s.driverMode == "zlgcan") return hal::makeZlgCanDllTransport(s, "__edt_missing_zlg_dir__");
     return hal::makeNativeZqwlCanTransport(s, std::make_unique<VirtualZqwlStream>(fw));
   };
   engine::Engine eng(std::move(opt));

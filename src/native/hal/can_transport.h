@@ -119,12 +119,14 @@ class CanTransport : public Transport {
 // SetupAPI enumeration matching USB VID_3562 & PID_0100..0105.
 std::vector<CanDeviceInfo> enumerateCanDevices();
 
-// Checks <exeDir>\drivers\zlgcan.dll then <exeDir>\zlgcan.dll without searching PATH or CWD.
-ZlgDllStatus probeZlgCanDll();
+// Checks <dir>\drivers\zlgcan.dll then <dir>\zlgcan.dll (defaults to exe directory)
+// without searching PATH or CWD.
+ZlgDllStatus probeZlgCanDll(std::string_view searchDirOverride = {});
 
 std::unique_ptr<CanTransport> makeCanFdTransport(const project::CanFdSettings& settings);
 std::unique_ptr<CanTransport> makeNativeZqwlCanTransport(
     const project::CanFdSettings& settings, std::unique_ptr<CanByteStream> customStream = nullptr);
-std::unique_ptr<CanTransport> makeZlgCanDllTransport(const project::CanFdSettings& settings);
+std::unique_ptr<CanTransport> makeZlgCanDllTransport(const project::CanFdSettings& settings,
+                                                     std::string searchDirOverride = {});
 
 }  // namespace edt::hal
