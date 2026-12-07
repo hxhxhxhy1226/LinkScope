@@ -149,6 +149,18 @@ void SinkProxy::onLineError(const std::vector<std::string>& errors, int64_t) {
           [&](ChannelRuntime& rt, Instance& inst) { impl_->onLineError(rt, inst, errors); });
 }
 
+void SinkProxy::onCanFrame(const hal::CanFrameEvent& ev, int64_t monoUs) {
+  deliver(m_, detached_, *impl_, channelId_, generation_, [&](ChannelRuntime& rt, Instance& inst) {
+    impl_->onCanFrame(rt, inst, ev, monoUs);
+  });
+}
+
+void SinkProxy::onCanStatus(const hal::CanDeviceStatus& status, int64_t monoUs) {
+  deliver(m_, detached_, *impl_, channelId_, generation_, [&](ChannelRuntime& rt, Instance& inst) {
+    impl_->onCanStatus(rt, inst, status, monoUs);
+  });
+}
+
 void SinkProxy::onStopped(bool orderly, const hal::Error& reason, int64_t monoUs) {
   deliver(m_, detached_, *impl_, channelId_, generation_, [&](ChannelRuntime& rt, Instance& inst) {
     impl_->onStopped(rt, inst, orderly, reason, monoUs);
@@ -441,6 +453,75 @@ void Engine::Impl::onLineError(ChannelRuntime& rt, Instance&, const std::vector<
   j["channelId"] = rt.id;
   j["errors"] = errors;
   emit("line.error", std::move(j));
+}
+
+namespace {
+const char* busStateString(zqwl::BusState s) {
+  switch (s) {
+    case zqwl::BusState::Normal: return "normal";
+    case zqwl::BusState::Warning: return "warning";
+    case zqwl::BusState::Passive: return "passive";
+    case zqwl::BusState::BusOff: return "busOff";
+  }
+  return "normal";
+}
+}  // namespace
+
+void Engine::Impl::onCanFrame(ChannelRuntime& rt, Instance&, const hal::CanFrameEvent& ev,
+                              int64_t) {
+  const size_t n = ev.frame.type == zqwl::FrameType::Remote ? 0 : ev.frame.dlc;
+  if (ev.isTx) {
+    rt.txBytes += n;
+    ++rt.txEvents;
+  } else {
+    rt.rxBytes += n;
+    ++rt.rxEvents;
+  }
+  emitCanFrameEvent(rt, ev, std::string());
+}
+
+void Engine::Impl::onCanStatus(ChannelRuntime& rt, Instance& inst,
+                               const hal::CanDeviceStatus& status, int64_t) {
+  inst.can.status = status;
+  Json subs = Json::array();
+  for (uint8_t i = 0; i < status.channelCount && i < 4; ++i) {
+    const auto& ch = status.channels[i];
+    Json sc = Json::object();
+    sc["index"] = ch.index;
+    sc["open"] = ch.open;
+    sc["busState"] = busStateString(ch.busState);
+    sc["txRateFps"] = ch.txRateFps;
+    sc["rxRateFps"] = ch.rxRateFps;
+    sc["txErrorCount"] = ch.txErrorCount;
+    sc["rxErrorCount"] = ch.rxErrorCount;
+    sc["busLoadPct"] = ch.busLoadPct;
+    subs.push_back(std::move(sc));
+  }
+  Json stEv = Json::object();
+  stEv["channelId"] = rt.id;
+  stEv["channelCount"] = status.channelCount;
+  stEv["subChannels"] = std::move(subs);
+  emit("can.status", std::move(stEv));
+
+  for (uint8_t i = 0; i < status.channelCount && i < 4; ++i) {
+    const auto& ch = status.channels[i];
+    const bool stateDegraded =
+        ch.busState != zqwl::BusState::Normal && ch.busState != inst.can.lastBusState[i];
+    const bool errIncreased =
+        ch.txErrorCount > inst.can.lastTec[i] || ch.rxErrorCount > inst.can.lastRec[i];
+    if (stateDegraded || errIncreased) {
+      Json errEv = Json::object();
+      errEv["channelId"] = rt.id;
+      errEv["subChannel"] = ch.index;
+      errEv["busState"] = busStateString(ch.busState);
+      errEv["txErrorCount"] = ch.txErrorCount;
+      errEv["rxErrorCount"] = ch.rxErrorCount;
+      emit("can.error", std::move(errEv));
+    }
+    inst.can.lastBusState[i] = ch.busState;
+    inst.can.lastTec[i] = ch.txErrorCount;
+    inst.can.lastRec[i] = ch.rxErrorCount;
+  }
 }
 
 // The transport ended by itself (device lost, connection closed or failed). Never called

@@ -119,7 +119,8 @@ globalThis.document = {
   querySelector: (query) => query === 'input[name="send-enc"]:checked'
     ? [...radios.values()].find((r) => r.checked)
     : radios.get(query.match(/value="([^"]+)"/)?.[1]),
-  querySelectorAll: (query) => query === 'dialog' ? [get('dlg-confirm'), get('dlg-channel')]
+  querySelectorAll: (query) => query === 'dialog'
+    ? [get('dlg-confirm'), get('dlg-channel'), get('dlg-can-info'), get('dlg-can-filters'), get('dlg-can-subcfg'), get('dlg-can-calc')]
     : query === 'input[name="term-view"]' ? [...viewRadios.values()]
       : query === 'input[name="filter-dir"]' ? [...dirRadios.values()]
         : query === 'input[name="send-mode"]' ? [...modeRadios.values()]
@@ -263,11 +264,11 @@ await test('an old channel-save response preserves the reopened dialog and its n
   await get('ch-cancel').fire('click');
 });
 
-await test('two-step Add Channel dialog exposes only 5 real types and validates RTT USB/bridge', async () => {
+await test('two-step Add Channel dialog exposes 6 real types and validates RTT USB/bridge', async () => {
   assert.equal(get('btn-add-rtt'), undefined, 'independent Add RTT button must not exist');
-  assert.equal(get('ch-type-grid').children.length, 5, 'only the 5 backend-supported channel types may appear');
+  assert.equal(get('ch-type-grid').children.length, 6, 'all 6 backend-supported channel types must appear');
   const cardTypes = get('ch-type-grid').children.map((c) => c.dataset.type);
-  assert.deepEqual(cardTypes, ['serial', 'jlinkRtt', 'tcpClient', 'tcpServer', 'udp']);
+  assert.deepEqual(cardTypes, ['serial', 'jlinkRtt', 'tcpClient', 'tcpServer', 'udp', 'canFd']);
 
   const before = requests.length;
   await get('btn-add-channel').fire('click');

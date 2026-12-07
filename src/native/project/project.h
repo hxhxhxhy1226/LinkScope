@@ -51,8 +51,8 @@ namespace edt::project {
 constexpr int kSchemaVersion = 1;
 constexpr size_t kMaxPresetBytes = 1024 * 1024;
 
-enum class ChannelType { Serial, TcpClient, TcpServer, Udp, JLinkRtt };
-const char* toString(ChannelType t);  // "serial", "tcpClient", "tcpServer", "udp", "jlinkRtt"
+enum class ChannelType { Serial, TcpClient, TcpServer, Udp, JLinkRtt, CanFd };
+const char* toString(ChannelType t);  // "serial", "tcpClient", "tcpServer", "udp", "jlinkRtt", "canFd"
 std::optional<ChannelType> channelTypeFromString(std::string_view s);
 
 enum class Parity { None, Odd, Even, Mark, Space };
@@ -104,8 +104,73 @@ struct JLinkRttSettings {
   uint32_t connectTimeoutMs = 10000;        // both modes
 };
 
+struct CanFilterRule {
+  bool enabled = true;
+  bool extended = false;
+  uint32_t acceptId = 0;
+  uint32_t mask = 0x7FF;
+};
+
+struct CanBitTimingConfig {
+  uint16_t brp = 6;
+  uint8_t tseg1 = 15;
+  uint8_t tseg2 = 4;
+  uint8_t sjw = 1;
+};
+
+struct CanSubChannelConfig {
+  bool enabled = false;
+  std::string protocol = "canfd";       // "can" | "canfd"
+  std::string canfdStandard = "iso";    // "iso" | "nonIso"
+  std::string workMode = "normal";      // "normal" | "listenOnly"
+  uint32_t arbBaud = 500000;
+  uint32_t dataBaud = 2000000;
+  bool customBaud = false;
+  CanBitTimingConfig arbTiming{};
+  CanBitTimingConfig dataTiming{};
+  std::string customBaudString;
+  bool resistanceEnabled = false;
+  bool filterEnabled = false;
+  std::vector<CanFilterRule> filters;
+};
+
+struct CanGroupSendItem {
+  bool enabled = true;
+  uint8_t channelIndex = 0;
+  uint32_t id = 0x100;
+  bool extended = false;
+  bool remote = false;
+  bool canfd = false;
+  bool brs = false;
+  uint8_t dlc = 8;
+  std::string dataHex;
+  uint32_t delayMs = 100;
+};
+
+struct CanGroupSendConfig {
+  uint32_t periodMs = 1000;
+  int32_t repeatCount = 1;  // -1 = continuous, else 1..10000000
+  uint8_t txMode = 0;       // 0..3
+  std::vector<CanGroupSendItem> items;
+  bool empty() const {
+    return items.empty() && periodMs == 1000 && repeatCount == 1 && txMode == 0;
+  }
+};
+
+struct CanFdSettings {
+  std::string driverMode = "native";  // "native" | "zlgcan"
+  std::string portName;               // COMx (required in native mode)
+  uint32_t deviceType = 42;           // ZLG device type: 3, 4, 41, 42, 43, 200, 201
+  uint32_t deviceIndex = 0;           // 0..15
+  uint8_t channelCount = 1;           // 1, 2, or 4
+  bool saveToFlash = false;
+  std::vector<CanSubChannelConfig> channels{1};
+  CanGroupSendConfig groupSend;
+};
+
 // The variant index matches ChannelType order.
-using ChannelSettings = std::variant<SerialSettings, TcpClientSettings, TcpServerSettings, UdpSettings, JLinkRttSettings>;
+using ChannelSettings = std::variant<SerialSettings, TcpClientSettings, TcpServerSettings,
+                                     UdpSettings, JLinkRttSettings, CanFdSettings>;
 ChannelType typeOf(const ChannelSettings& s);
 
 struct Channel {

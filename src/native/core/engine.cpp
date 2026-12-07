@@ -261,6 +261,7 @@ Json Engine::Impl::channelJson(const ChannelRuntime& rt) const {
   c["txEvents"] = std::to_string(rt.txEvents);
   j["counters"] = std::move(c);
   j["modbusBusy"] = rt.modbusOpSeq != 0;
+  j["can"] = canRuntimeJson(rt);
   return j;
 }
 
@@ -294,13 +295,13 @@ namespace {
 // docs/API.md "快照" capabilities, exactly as documented for this version.
 const Json& capabilitiesJson() {
   static const Json caps = Json::parse(R"({
-    "channelTypes": ["serial", "tcpClient", "tcpServer", "udp", "jlinkRtt"],
-    "rawSend": {"serial": true, "tcpClient": true, "tcpServer": true, "udp": true, "jlinkRtt": true},
-    "modbusRequests": {"serial": "rtu", "tcpClient": "tcp", "tcpServer": null, "udp": null, "jlinkRtt": null},
-    "modbusObserve": {"serial": "rtu", "tcpClient": "tcp", "tcpServer": "tcp", "udp": null, "jlinkRtt": null},
+    "channelTypes": ["serial", "tcpClient", "tcpServer", "udp", "jlinkRtt", "canFd"],
+    "rawSend": {"serial": true, "tcpClient": true, "tcpServer": true, "udp": true, "jlinkRtt": true, "canFd": false},
+    "modbusRequests": {"serial": "rtu", "tcpClient": "tcp", "tcpServer": null, "udp": null, "jlinkRtt": null, "canFd": null},
+    "modbusObserve": {"serial": "rtu", "tcpClient": "tcp", "tcpServer": "tcp", "udp": null, "jlinkRtt": null, "canFd": null},
     "projectFiles": true,
     "broadcast": false, "slaveSimulation": false, "loopSend": true, "periodicPoll": false,
-    "autoReconnect": false, "scriptedWrite": false, "can": false, "jlinkRtt": true,
+    "autoReconnect": false, "scriptedWrite": false, "can": true, "jlinkRtt": true,
     "waveform": true, "diskCapture": false})");
   return caps;
 }
@@ -443,6 +444,8 @@ std::unique_ptr<hal::Transport> makeDefaultTransport(const project::Channel& cha
                                    kMaxUdpDatagramBytes);
     case project::ChannelType::JLinkRtt:
       return hal::makeJLinkRttTransport(std::get<project::JLinkRttSettings>(channel.settings));
+    case project::ChannelType::CanFd:
+      return hal::makeCanFdTransport(std::get<project::CanFdSettings>(channel.settings));
   }
   return nullptr;
 }

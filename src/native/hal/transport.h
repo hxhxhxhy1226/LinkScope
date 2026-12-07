@@ -31,6 +31,10 @@
 
 namespace edt::hal {
 
+class CanTransport;
+struct CanFrameEvent;
+struct CanDeviceStatus;
+
 struct Error {
   // Stable codes used by the API and UI:
   //  port_not_found, port_busy, unsupported_settings, device_lost, write_timeout,
@@ -79,6 +83,9 @@ class Sink {
   // Serial line errors from ClearCommError: "framing", "parity", "overrun",
   // "rxOverflow", "break". Only called when at least one is set.
   virtual void onLineError(const std::vector<std::string>& errors, int64_t monoUs) = 0;
+  // Optional CAN/CANFD callbacks (unused by stream/datagram transports).
+  virtual void onCanFrame(const CanFrameEvent&, int64_t) {}
+  virtual void onCanStatus(const CanDeviceStatus&, int64_t) {}
   // The transport stopped on its own: orderly EOF from the tcpClient peer
   // (orderly = true, reason.code connection_closed) or a failure (device removed,
   // connection reset, listening socket failed). Called at most once, never after
@@ -128,6 +135,9 @@ class Transport {
 
   // See the threading contract above. Idempotent.
   virtual bool shutdown(int timeoutMs) = 0;
+
+  // Non-null only for CAN/CANFD transports.
+  virtual CanTransport* asCanTransport() { return nullptr; }
 };
 
 struct SerialReadTimeouts {

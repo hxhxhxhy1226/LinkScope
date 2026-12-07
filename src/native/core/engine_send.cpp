@@ -271,12 +271,16 @@ ApiResult Engine::send(const std::string& channelId, const Json& body) {
   ChannelRuntime* rt = d.runtime(channelId);
   const project::Channel* ch = d.project.findChannel(channelId);
   if (!rt || !ch) return toResult(notFound("通道不存在"));
+  const project::ChannelType type = ch->type();
+  if (type == project::ChannelType::CanFd) {
+    return toResult(
+        makeError(501, "unsupported", "CAN/CANFD 通道请使用 CAN 帧发送接口", {}, channelId));
+  }
   if (rt->state != ChState::Running || !rt->inst)
     return toResult(invalidState(*rt, "通道未运行，不能发送"));
   if (!knownEncoding)
     return channelError(invalidField("encoding", "encoding 只能是 hex 或 base64"), channelId);
   if (!decoded) return channelError(invalidData("发送数据无法解码：" + decodeError), channelId);
-  const project::ChannelType type = ch->type();
   const bool udp = type == project::ChannelType::Udp;
   if (udp && decoded->size() > kMaxUdpDatagramBytes)
     return channelError(payloadTooLarge("UDP 数据报不能超过 65507 字节"), channelId);

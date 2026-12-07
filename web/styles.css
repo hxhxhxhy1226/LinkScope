@@ -255,6 +255,7 @@ ul.nav-list, .channel-list, .port-list, .items, .plain-list, .frames { list-styl
 .ch-type-ico.ico-tcpClient { background: linear-gradient(140deg, #7d7aff, #5856d6); }
 .ch-type-ico.ico-tcpServer { background: linear-gradient(140deg, #da8fff, #af52de); }
 .ch-type-ico.ico-udp { background: linear-gradient(140deg, #63d4e8, #30b0c7); }
+.ch-type-ico.ico-canFd { background: linear-gradient(140deg, #34d399, #059669); }
 
 /* ---- 状态脉动圆点 ---- */
 .dot { width: 6px; height: 6px; border-radius: 50%; flex: none; background: var(--ctl); display: inline-block; }
@@ -578,7 +579,7 @@ fieldset { margin: 0; padding: 0; border: 0; min-width: 0; }
 .pb-sub { font-size: 11px; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pagebar .right { margin-left: auto; display: flex; gap: 8px; align-items: center; }
 @media (min-width: 761px) {
-  body[data-view="terminal"] .pagebar { display: none; }
+  body[data-view="terminal"] .pagebar, body[data-view="can"] .pagebar { display: none; }
   .mob-conn-btn { display: none; }
 }
 
@@ -828,6 +829,134 @@ fieldset { margin: 0; padding: 0; border: 0; min-width: 0; }
   accent-color: var(--accent); background: var(--fill); margin: 3px 0 4px;
 }
 #cmp-pane-file input[type="file"] { max-width: 240px; min-height: 24px; padding: 2px 6px; font-size: 11px; }
+
+/* ============================================================================
+   CAN / CANFD 工作台视图 (.view-can) 与 CAN 弹窗表格
+   ============================================================================ */
+.view-can { overflow: hidden; padding-bottom: 0; }
+.can-empty-panel {
+  flex: 1 1 auto; display: flex; align-items: center; justify-content: center; padding: 20px;
+}
+.can-quick-list {
+  display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 12px;
+}
+.can-workspace {
+  flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; gap: 8px;
+}
+.can-head-panel {
+  flex: none; padding: 10px 14px; display: flex; flex-direction: column; gap: 8px; border-radius: 16px;
+}
+.can-head-top {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px;
+}
+.can-id-group { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 7px; min-width: 0; }
+.can-id-group b { font-size: 13px; font-weight: 700; color: var(--text); }
+.can-head-actions {
+  margin-left: auto; display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+}
+.can-sub-cards {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px;
+}
+.can-sub-card {
+  border: 1px solid var(--line); border-radius: 11px; padding: 8px 11px;
+  background: var(--bg-side); display: flex; flex-direction: column; gap: 5px;
+}
+.can-sub-card.open { border-color: var(--line-2); background: var(--panel); }
+.can-sub-top { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.can-sub-metrics {
+  display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 11px; color: var(--text-2);
+}
+.can-bus-badge {
+  font-size: 10.5px; font-weight: 600; padding: 2px 7px; border-radius: 6px; white-space: nowrap;
+}
+.can-bus-badge.good { background: var(--ok-bg); color: var(--ok); }
+.can-bus-badge.warn { background: var(--warn-bg); color: var(--warn); }
+.can-bus-badge.bad { background: var(--bad-bg); color: var(--bad); }
+.can-bus-badge.plain { background: var(--fill); color: var(--text-2); }
+
+.can-table-card {
+  flex: 1 1 0; min-height: 150px; display: flex; flex-direction: column; border-radius: 16px;
+}
+.can-tools {
+  flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 5px 6px;
+  padding: 7px 12px; border-bottom: 1px solid var(--line);
+}
+.can-tools .compact-sel { max-width: 106px; min-height: 26px; padding: 3px 20px 3px 8px; }
+.can-table-stats { font-size: 10.5px; color: var(--text-2); }
+.can-grid-head {
+  flex: none; height: 28px; display: grid;
+  grid-template-columns: 54px 92px 46px 50px 96px 56px 56px 76px 46px minmax(0, 1fr);
+  align-items: center; column-gap: 8px; padding: 0 12px;
+  background: var(--bg-side); border-bottom: 1px solid var(--line);
+  color: var(--text-2); font-size: 11px; font-weight: 600; user-select: none;
+}
+.can-grid-head .num { text-align: right; }
+.can-frame-list {
+  flex: 1 1 0; min-height: 100px; overflow-y: auto; overflow-x: hidden;
+  scrollbar-gutter: stable; font-size: 11.5px; overscroll-behavior: contain;
+}
+.can-frame-list:empty { display: flex; align-items: center; justify-content: center; }
+.can-frame-list:empty::before {
+  content: "暂无 CAN / CANFD 帧数据，启动子通道后将实时显示…";
+  font-family: var(--ui); font-size: 12px; color: var(--text-3); padding: 20px; text-align: center;
+}
+.can-row {
+  display: grid;
+  grid-template-columns: 54px 92px 46px 50px 96px 56px 56px 76px 46px minmax(0, 1fr);
+  align-items: baseline; column-gap: 8px; min-height: 26px;
+  padding: 3px 12px; border-bottom: 1px solid var(--row-line);
+}
+.can-row:last-child { border-bottom: none; }
+.can-row:hover { background: var(--rx-bg); }
+.can-row.tx:hover { background: var(--tx-bg); }
+.can-row > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.can-row .num { text-align: right; color: var(--text-2); }
+.can-row .col-time { color: var(--text-3); font-size: 11px; }
+.can-row .col-dir {
+  font-family: var(--mono); font-size: 10px; font-weight: 700; text-align: center;
+  padding: 1px 5px; border-radius: 5px; justify-self: start;
+}
+.can-row .col-dir.rx { background: var(--rx-bg); color: var(--rx); }
+.can-row .col-dir.tx { background: var(--tx-bg); color: var(--tx); }
+.can-row.rx .col-id, .can-row.rx .col-data { color: var(--rx); }
+.can-row.tx .col-id, .can-row.tx .col-data { color: var(--tx); }
+.can-row .col-data {
+  white-space: pre-wrap; overflow: visible; text-overflow: clip; overflow-wrap: anywhere;
+  font-weight: 500; user-select: text;
+}
+
+.can-composer { margin-top: 0; }
+.can-composer.folded .cmp-body { display: none; }
+.can-composer.folded .cmp-top { padding-bottom: 0; border-bottom: 0; }
+.can-composer.folded .cmp-fold-btn .svg-ico { transform: rotate(180deg); }
+.can-send-title { font-size: 12px; font-weight: 700; color: var(--text); }
+.can-tx-row {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding-top: 6px;
+}
+.can-tx-row .compact-sel { min-height: 26px; padding: 2px 20px 2px 8px; max-width: 114px; }
+.can-id-input { width: 108px; min-height: 26px; padding: 2px 7px; font-size: 11.5px; }
+.can-data-wrap { flex: 1 1 240px; min-width: 180px; }
+.can-data-input { flex: 1 1 auto; min-height: 26px; padding: 2px 8px; font-size: 11.5px; }
+
+/* Add/Edit CAN Dialog & Sub-dialogs */
+.can-dll-note { align-self: center; }
+.can-flash-fld { gap: 6px; }
+.can-subcfg-box { display: flex; flex-direction: column; gap: 8px; }
+.can-subcfg-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.can-sub-tabs { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+.can-sub-body { padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
+.can-custom-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+
+.can-flt-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; margin-bottom: 10px; }
+.can-flt-table-wrap { max-height: 330px; overflow-y: auto; border: 1px solid var(--line); border-radius: 10px; }
+.can-flt-table th, .can-flt-table td { padding: 5px 8px; }
+.can-flt-hex { width: 108px; min-height: 25px; padding: 2px 7px; font-size: 11px; }
+
+.can-calc-tables { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 12px; }
+.can-calc-pane h4 { font-size: 11.5px; font-weight: 700; margin: 0 0 6px; color: var(--text); }
+.can-calc-scroll { max-height: 210px; overflow-y: auto; border: 1px solid var(--line); border-radius: 10px; }
+.can-calc-tb th, .can-calc-tb td { padding: 5px 7px; font-size: 11px; cursor: pointer; }
+.can-calc-tb tbody tr.sel td { background: var(--sel); color: var(--accent); font-weight: 600; }
 
 /* ============================================================================
    VOFA+ 级实时波形示波器视图 (.view-waveform)
@@ -1154,6 +1283,11 @@ dialog::backdrop { background: var(--backdrop); backdrop-filter: blur(10px); }
   .wf-side { border-left: 0; border-top: 1px solid var(--line); max-height: 150px; }
   .wf-legend { flex-direction: row; flex-wrap: wrap; }
   .wf-legend > li { flex: 1 1 140px; }
+  .can-calc-tables { grid-template-columns: minmax(0, 1fr); }
+  .can-grid-head, .can-row {
+    grid-template-columns: 44px 78px 42px 46px 86px 50px 50px 68px 40px minmax(0, 1fr);
+    column-gap: 6px; padding-left: 8px; padding-right: 8px;
+  }
   .msg-head, .row {
     grid-template-columns: 94px minmax(86px, 120px) 60px 52px minmax(0, 1fr);
     column-gap: 8px; padding-left: 12px; padding-right: 12px;
@@ -1179,7 +1313,7 @@ dialog::backdrop { background: var(--backdrop); backdrop-filter: blur(10px); }
   }
   .drawer-head { justify-content: space-between; margin-bottom: 10px; }
   .brand-text { display: flex; }
-  .nav-list { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 5px; }
+  .nav-list { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px; }
   .rail-btn { width: 100%; height: 42px; flex-direction: column; gap: 2px; }
   .rail-btn .nav-lbl { display: inline; font-size: 10px; line-height: 1.1; }
   .rail-btn .tip { display: none; }
@@ -1217,6 +1351,16 @@ dialog::backdrop { background: var(--backdrop); backdrop-filter: blur(10px); }
   .wf-quick-slots { margin-left: 0; }
   .kpis, .form-grid { grid-template-columns: minmax(0, 1fr); }
   .type-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .view-can { overflow-y: auto; }
+  .can-workspace { flex: 1 0 auto; }
+  .can-table-card { min-height: 240px; }
+  .can-grid-head { display: none; }
+  .can-row {
+    grid-template-columns: 74px 42px 46px 84px minmax(0, 1fr);
+    column-gap: 6px; padding: 6px 8px;
+  }
+  .can-row .col-seq, .can-row .col-type, .can-row .col-fmt, .can-row .col-dlc { display: none; }
+  .can-row .col-data { grid-column: 1 / -1; }
   .dlg-steps { display: none; }
   .sheet-hd { padding: 18px 18px 6px; }
   .sheet-bd { padding: 12px 18px; }

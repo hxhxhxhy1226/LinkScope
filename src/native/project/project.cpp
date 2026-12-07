@@ -8,6 +8,7 @@
 
 #include "core/bytes.h"
 #include "core/strings.h"
+#include "protocol/zqwl_canfd.h"
 
 namespace edt::project {
 
@@ -20,13 +21,14 @@ const char* toString(ChannelType t) {
     case ChannelType::TcpServer: return "tcpServer";
     case ChannelType::Udp: return "udp";
     case ChannelType::JLinkRtt: return "jlinkRtt";
+    case ChannelType::CanFd: return "canFd";
   }
   return "serial";
 }
 
 std::optional<ChannelType> channelTypeFromString(std::string_view s) {
   for (ChannelType t : {ChannelType::Serial, ChannelType::TcpClient, ChannelType::TcpServer,
-                        ChannelType::Udp, ChannelType::JLinkRtt}) {
+                        ChannelType::Udp, ChannelType::JLinkRtt, ChannelType::CanFd}) {
     if (s == toString(t)) return t;
   }
   return std::nullopt;
@@ -497,6 +499,211 @@ JLinkRttSettings parseJLinkRtt(const Obj& o) {
   return s;
 }
 
+bool readBool(const Json& j, const std::string& path);
+
+bool isSupportedZlgDeviceType(int64_t t) {
+  switch (t) {
+    case 3:
+    case 4:
+    case 41:
+    case 42:
+    case 43:
+    case 200:
+    case 201:
+      return true;
+    default:
+      return false;
+  }
+}
+
+CanBitTimingConfig parseCanBitTiming(const Json& j, const std::string& path) {
+  const Obj o = asObject(j, path);
+  o.allow({"brp", "tseg1", "tseg2", "sjw"});
+  CanBitTimingConfig t;
+  t.brp = static_cast<uint16_t>(intMember(o, "brp", 1, 1024));
+  t.tseg1 = static_cast<uint8_t>(intMember(o, "tseg1", 1, 16));
+  t.tseg2 = static_cast<uint8_t>(intMember(o, "tseg2", 1, 8));
+  t.sjw = static_cast<uint8_t>(intMember(o, "sjw", 1, 4));
+  if (t.tseg2 < t.sjw) fail(o.at("tseg2"), "TSEG2 不能小于 SJW");
+  return t;
+}
+
+CanFilterRule parseCanFilterRule(const Json& j, const std::string& path) {
+  const Obj o = asObject(j, path);
+  o.allow({"enabled", "extended", "acceptId", "mask"});
+  CanFilterRule r;
+  r.enabled = readBool(o.req("enabled"), o.at("enabled"));
+  r.extended = readBool(o.req("extended"), o.at("extended"));
+  const int64_t maxId = r.extended ? 0x1FFFFFFFL : 0x7FFL;
+  r.acceptId = static_cast<uint32_t>(intMember(o, "acceptId", 0, maxId));
+  r.mask = static_cast<uint32_t>(intMember(o, "mask", 0, maxId));
+  return r;
+}
+
+CanSubChannelConfig parseCanSubChannel(const Json& j, const std::string& path, size_t index,
+                                       const std::string& driverMode) {
+  const Obj o = asObject(j, path);
+  o.allow({"enabled", "protocol", "canfdStandard", "workMode", "arbBaud", "dataBaud", "customBaud",
+           "arbTiming", "dataTiming", "customBaudString", "resistanceEnabled", "filterEnabled",
+           "filters"});
+  CanSubChannelConfig c;
+  c.enabled = readBool(o.req("enabled"), o.at("enabled"));
+  c.protocol = readString(o.req("protocol"), o.at("protocol"));
+  if (c.protocol != "can" && c.protocol != "canfd") fail(o.at("protocol"), "应为 can 或 canfd");
+  c.canfdStandard = readString(o.req("canfdStandard"), o.at("canfdStandard"));
+  if (c.canfdStandard != "iso" && c.canfdStandard != "nonIso")
+    fail(o.at("canfdStandard"), "应为 iso 或 nonIso");
+  c.workMode = readString(o.req("workMode"), o.at("workMode"));
+  if (c.workMode != "normal" && c.workMode != "listenOnly")
+    fail(o.at("workMode"), "应为 normal 或 listenOnly");
+  if (driverMode == "native") {
+    if (c.canfdStandard == "nonIso")
+      fail(o.at("canfdStandard"), "原生串口协议模式仅支持 ISO CANFD，若需 Non-ISO 请切换为 zlgcan DLL 模式");
+    if (c.workMode == "listenOnly")
+      fail(o.at("workMode"), "原生串口协议模式不支持只听模式，若需只听模式请切换为 zlgcan DLL 模式");
+  }
+
+  c.arbBaud = static_cast<uint32_t>(intMember(o, "arbBaud", 1, 10000000));
+  if (!zqwl::arbBaudToCode(c.arbBaud))
+    fail(o.at("arbBaud"), "仲裁域波特率不在预置列表中（5000–1000000 bps）");
+  c.dataBaud = static_cast<uint32_t>(intMember(o, "dataBaud", 1, 10000000));
+  if (!zqwl::dataBaudToCode(c.dataBaud))
+    fail(o.at("dataBaud"), "数据域波特率不在预置列表中（100000–5000000 bps）");
+
+  c.customBaud = readBool(o.req("customBaud"), o.at("customBaud"));
+  if (c.customBaud && index == 3) {
+    fail(o.at("customBaud"), "CAN3 仅支持常用波特率码，不支持自定义波特率");
+  }
+  if (const Json* at = o.present("arbTiming")) {
+    c.arbTiming = parseCanBitTiming(*at, o.at("arbTiming"));
+  } else if (c.customBaud) {
+    fail(o.at("arbTiming"), "缺少必填字段");
+  }
+  if (const Json* dt = o.present("dataTiming")) {
+    c.dataTiming = parseCanBitTiming(*dt, o.at("dataTiming"));
+  } else if (c.customBaud) {
+    fail(o.at("dataTiming"), "缺少必填字段");
+  }
+  if (const Json* cbs = o.present("customBaudString")) {
+    c.customBaudString = readString(*cbs, o.at("customBaudString"));
+    if (c.customBaudString.size() > 128) fail(o.at("customBaudString"), "不能超过 128 个字符");
+  }
+  if (const Json* res = o.present("resistanceEnabled")) {
+    c.resistanceEnabled = readBool(*res, o.at("resistanceEnabled"));
+  }
+  c.filterEnabled = readBool(o.req("filterEnabled"), o.at("filterEnabled"));
+  if (const Json* flt = o.present("filters")) {
+    if (!flt->is_array()) fail(o.at("filters"), "应为数组");
+    if (flt->size() > zqwl::kMaxFiltersPerChannel)
+      fail(o.at("filters"), "每个通道最多支持 14 组硬件滤波器");
+    c.filters.reserve(flt->size());
+    for (size_t i = 0; i < flt->size(); ++i) {
+      c.filters.push_back(parseCanFilterRule((*flt)[i], element(o.at("filters"), i)));
+    }
+  }
+  return c;
+}
+
+CanGroupSendItem parseCanGroupSendItem(const Json& j, const std::string& path, uint8_t channelCount) {
+  const Obj o = asObject(j, path);
+  o.allow({"enabled", "channelIndex", "id", "extended", "remote", "canfd", "brs", "dlc",
+           "dataHex", "delayMs"});
+  CanGroupSendItem item;
+  item.enabled = readBool(o.req("enabled"), o.at("enabled"));
+  item.channelIndex = static_cast<uint8_t>(
+      intMember(o, "channelIndex", 0, static_cast<int64_t>(channelCount) - 1));
+  item.extended = readBool(o.req("extended"), o.at("extended"));
+  const int64_t maxId = item.extended ? 0x1FFFFFFFL : 0x7FFL;
+  item.id = static_cast<uint32_t>(intMember(o, "id", 0, maxId));
+  item.remote = readBool(o.req("remote"), o.at("remote"));
+  item.canfd = readBool(o.req("canfd"), o.at("canfd"));
+  item.brs = readBool(o.req("brs"), o.at("brs"));
+  if (item.canfd && item.remote) fail(o.at("remote"), "CANFD 协议不支持远程帧");
+  if (!item.canfd && item.brs) fail(o.at("brs"), "标准 CAN 帧不能启用 BRS 加速");
+  item.dlc = static_cast<uint8_t>(intMember(o, "dlc", 0, 64));
+  if (item.canfd) {
+    if (!zqwl::isValidCanFdDlc(item.dlc))
+      fail(o.at("dlc"), "CANFD 长度必须为 0–8、12、16、20、24、32、48 或 64");
+  } else if (!zqwl::isValidCanDlc(item.dlc)) {
+    fail(o.at("dlc"), "CAN 长度必须在 0–8 之间");
+  }
+  item.dataHex = readString(o.req("dataHex"), o.at("dataHex"));
+  std::string hexErr;
+  const auto decoded = bytes::parseHex(item.dataHex, &hexErr);
+  if (!decoded) fail(o.at("dataHex"), "无法按 Hex 解码：" + hexErr);
+  if (item.remote && !decoded->empty()) fail(o.at("dataHex"), "远程帧不能携带数据");
+  if (!item.remote && decoded->size() > item.dlc)
+    fail(o.at("dataHex"), "数据字节数不能超过帧长度 DLC");
+  item.delayMs = static_cast<uint32_t>(intMember(o, "delayMs", 0, 60000));
+  return item;
+}
+
+CanGroupSendConfig parseCanGroupSend(const Json& j, const std::string& path, uint8_t channelCount) {
+  const Obj o = asObject(j, path);
+  o.allow({"periodMs", "repeatCount", "txMode", "items"});
+  CanGroupSendConfig cfg;
+  if (const Json* v = o.present("periodMs"))
+    cfg.periodMs = static_cast<uint32_t>(readInt(*v, o.at("periodMs"), 0, 3600000));
+  if (const Json* v = o.present("repeatCount")) {
+    const int64_t rc = readInt(*v, o.at("repeatCount"), -1, 10000000);
+    if (rc == 0) fail(o.at("repeatCount"), "发送次数须为 -1（持续）或 1 到 10000000");
+    cfg.repeatCount = static_cast<int32_t>(rc);
+  }
+  if (const Json* v = o.present("txMode"))
+    cfg.txMode = static_cast<uint8_t>(readInt(*v, o.at("txMode"), 0, 3));
+  if (const Json* items = o.present("items")) {
+    if (!items->is_array()) fail(o.at("items"), "应为数组");
+    if (items->size() > 200) fail(o.at("items"), "组发送条目不能超过 200 条");
+    cfg.items.reserve(items->size());
+    for (size_t i = 0; i < items->size(); ++i) {
+      cfg.items.push_back(
+          parseCanGroupSendItem((*items)[i], element(o.at("items"), i), channelCount));
+    }
+  }
+  return cfg;
+}
+
+CanFdSettings parseCanFd(const Obj& o) {
+  o.allow({"driverMode", "portName", "deviceType", "deviceIndex", "channelCount", "saveToFlash",
+           "channels", "groupSend"});
+  CanFdSettings s;
+  s.driverMode = readString(o.req("driverMode"), o.at("driverMode"));
+  if (s.driverMode != "native" && s.driverMode != "zlgcan")
+    fail(o.at("driverMode"), "应为 native 或 zlgcan");
+  if (const Json* pn = o.present("portName")) {
+    s.portName = readString(*pn, o.at("portName"));
+    if (!s.portName.empty() && !isComPortName(s.portName))
+      fail(o.at("portName"), "应为 COM1 到 COM9999（大写 COM，数字不以 0 开头）");
+  }
+  if (s.driverMode == "native" && s.portName.empty()) {
+    fail(o.at("portName"), o.j.contains("portName") ? "原生串口协议模式必须填写端口名" : "缺少必填字段");
+  }
+  const int64_t dt = intMember(o, "deviceType", 1, 1000);
+  if (!isSupportedZlgDeviceType(dt))
+    fail(o.at("deviceType"), "不支持的设备类型（支持 3、4、41、42、43、200、201）");
+  s.deviceType = static_cast<uint32_t>(dt);
+  s.deviceIndex = static_cast<uint32_t>(intMember(o, "deviceIndex", 0, 15));
+  const int64_t chCount = intMember(o, "channelCount", 1, 4);
+  if (chCount != 1 && chCount != 2 && chCount != 4)
+    fail(o.at("channelCount"), "通道数只能为 1、2 或 4");
+  s.channelCount = static_cast<uint8_t>(chCount);
+  s.saveToFlash = readBool(o.req("saveToFlash"), o.at("saveToFlash"));
+
+  const Json& chs = o.req("channels");
+  if (!chs.is_array()) fail(o.at("channels"), "应为数组");
+  if (chs.size() != s.channelCount)
+    fail(o.at("channels"), "子通道数量必须等于 channelCount");
+  s.channels.clear();
+  s.channels.reserve(chs.size());
+  for (size_t i = 0; i < chs.size(); ++i) {
+    s.channels.push_back(parseCanSubChannel(chs[i], element(o.at("channels"), i), i, s.driverMode));
+  }
+  if (const Json* gs = o.present("groupSend")) {
+    s.groupSend = parseCanGroupSend(*gs, o.at("groupSend"), s.channelCount);
+  }
+  return s;
+}
+
 ChannelSettings parseSettings(ChannelType type, const Json& j, const std::string& path) {
   const Obj o = asObject(j, path);
   switch (type) {
@@ -505,6 +712,7 @@ ChannelSettings parseSettings(ChannelType type, const Json& j, const std::string
     case ChannelType::TcpServer: return parseTcpServer(o);
     case ChannelType::Udp: return parseUdp(o);
     case ChannelType::JLinkRtt: return parseJLinkRtt(o);
+    case ChannelType::CanFd: return parseCanFd(o);
   }
   fail(path, "未知的通道类型");
 }
@@ -523,7 +731,7 @@ void parseChannelFields(const Obj& o, bool withId, Channel& c) {
   const Json& t = o.req("type");
   const std::optional<ChannelType> type =
       t.is_string() ? channelTypeFromString(t.get_ref<const std::string&>()) : std::nullopt;
-  if (!type) fail(o.at("type"), "应为 serial、tcpClient、tcpServer、udp 或 jlinkRtt");
+  if (!type) fail(o.at("type"), "应为 serial、tcpClient、tcpServer、udp、jlinkRtt 或 canFd");
   c.settings = parseSettings(*type, o.req("settings"), o.at("settings"));
 }
 
@@ -825,6 +1033,72 @@ Json toJson(const ChannelSettings& s) {
     }
     if (!rtt->rttAddress.empty()) j["rttAddress"] = rtt->rttAddress;
     j["connectTimeoutMs"] = rtt->connectTimeoutMs;
+  } else if (const auto* can = std::get_if<CanFdSettings>(&s)) {
+    auto timingJson = [](const CanBitTimingConfig& t) {
+      Json tj = Json::object();
+      tj["brp"] = t.brp;
+      tj["tseg1"] = t.tseg1;
+      tj["tseg2"] = t.tseg2;
+      tj["sjw"] = t.sjw;
+      return tj;
+    };
+    j["driverMode"] = can->driverMode;
+    if (!can->portName.empty()) j["portName"] = can->portName;
+    j["deviceType"] = can->deviceType;
+    j["deviceIndex"] = can->deviceIndex;
+    j["channelCount"] = can->channelCount;
+    j["saveToFlash"] = can->saveToFlash;
+    Json chs = Json::array();
+    for (const CanSubChannelConfig& sub : can->channels) {
+      Json sc = Json::object();
+      sc["enabled"] = sub.enabled;
+      sc["protocol"] = sub.protocol;
+      sc["canfdStandard"] = sub.canfdStandard;
+      sc["workMode"] = sub.workMode;
+      sc["arbBaud"] = sub.arbBaud;
+      sc["dataBaud"] = sub.dataBaud;
+      sc["customBaud"] = sub.customBaud;
+      sc["arbTiming"] = timingJson(sub.arbTiming);
+      sc["dataTiming"] = timingJson(sub.dataTiming);
+      if (!sub.customBaudString.empty()) sc["customBaudString"] = sub.customBaudString;
+      sc["resistanceEnabled"] = sub.resistanceEnabled;
+      sc["filterEnabled"] = sub.filterEnabled;
+      Json flts = Json::array();
+      for (const CanFilterRule& r : sub.filters) {
+        Json fj = Json::object();
+        fj["enabled"] = r.enabled;
+        fj["extended"] = r.extended;
+        fj["acceptId"] = r.acceptId;
+        fj["mask"] = r.mask;
+        flts.push_back(std::move(fj));
+      }
+      sc["filters"] = std::move(flts);
+      chs.push_back(std::move(sc));
+    }
+    j["channels"] = std::move(chs);
+    if (!can->groupSend.empty()) {
+      Json gs = Json::object();
+      gs["periodMs"] = can->groupSend.periodMs;
+      gs["repeatCount"] = can->groupSend.repeatCount;
+      gs["txMode"] = can->groupSend.txMode;
+      Json items = Json::array();
+      for (const CanGroupSendItem& it : can->groupSend.items) {
+        Json ij = Json::object();
+        ij["enabled"] = it.enabled;
+        ij["channelIndex"] = it.channelIndex;
+        ij["id"] = it.id;
+        ij["extended"] = it.extended;
+        ij["remote"] = it.remote;
+        ij["canfd"] = it.canfd;
+        ij["brs"] = it.brs;
+        ij["dlc"] = it.dlc;
+        ij["dataHex"] = it.dataHex;
+        ij["delayMs"] = it.delayMs;
+        items.push_back(std::move(ij));
+      }
+      gs["items"] = std::move(items);
+      j["groupSend"] = std::move(gs);
+    }
   }
   return j;
 }

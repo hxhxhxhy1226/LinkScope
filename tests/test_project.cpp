@@ -482,7 +482,7 @@ EDT_TEST(tcp_settings_ranges) {
   // Settings are read for the declared type.
   EXPECT_PATH(with(base, "/channels/2/type", "tcpClient"), "channels[2].settings.localAddress");
   EXPECT_PATH(with(base, "/channels/2/type", "TCP"), "channels[2].type");
-  CHECK_EQ(errorMessage(with(base, "/channels/2/type", "TCP")), "应为 serial、tcpClient、tcpServer、udp 或 jlinkRtt");
+  CHECK_EQ(errorMessage(with(base, "/channels/2/type", "TCP")), "应为 serial、tcpClient、tcpServer、udp、jlinkRtt 或 canFd");
   EXPECT_PATH(without(base, "/channels/2/settings"), "channels[2].settings");
 }
 
@@ -743,7 +743,7 @@ EDT_TEST(parse_channel_definition) {
   CHECK_EQ(errorText(without(body, "/type")), "type 缺少必填字段");
   CHECK_EQ(errorText(without(body, "/displayName")), "displayName 缺少必填字段");
   CHECK_EQ(errorText(with(body, "/type", "tcpClient")), "settings.portName 未知字段");
-  CHECK_EQ(errorText(with(body, "/type", "TCP")), "type 应为 serial、tcpClient、tcpServer、udp 或 jlinkRtt");
+  CHECK_EQ(errorText(with(body, "/type", "TCP")), "type 应为 serial、tcpClient、tcpServer、udp、jlinkRtt 或 canFd");
   CHECK_EQ(errorText(with(body, "/settings", J("null"))), "settings 应为对象");
   CHECK_EQ(errorText(J("[]")), " 请求体应为 JSON 对象");
 
@@ -1475,6 +1475,101 @@ EDT_TEST(multisend_strict_types_unicode_bounds_and_empty_model_save) {
     CHECK_EQ(readRaw(path), original);
     CHECK_EQ(dir.names(), std::string("held.json"));
   }
+}
+
+EDT_TEST(canfd_channel_validation_and_roundtrip) {
+  const Json canBody = J(R"json({
+    "displayName": "ZQWL CANFD 测试",
+    "type": "canFd",
+    "settings": {
+      "driverMode": "native",
+      "portName": "COM9",
+      "deviceType": 41,
+      "deviceIndex": 0,
+      "channelCount": 2,
+      "saveToFlash": false,
+      "channels": [
+        {
+          "enabled": true,
+          "protocol": "canfd",
+          "canfdStandard": "iso",
+          "workMode": "normal",
+          "arbBaud": 1000000,
+          "dataBaud": 5000000,
+          "customBaud": true,
+          "arbTiming": {"brp": 3, "tseg1": 14, "tseg2": 5, "sjw": 1},
+          "dataTiming": {"brp": 1, "tseg1": 8, "tseg2": 3, "sjw": 1},
+          "customBaudString": "1Mbps(75%),5Mbps(75%),(60,03800E05,01800803)",
+          "resistanceEnabled": true,
+          "filterEnabled": true,
+          "filters": [
+            {"enabled": true, "extended": false, "acceptId": 256, "mask": 2032}
+          ]
+        },
+        {
+          "enabled": false,
+          "protocol": "can",
+          "canfdStandard": "iso",
+          "workMode": "normal",
+          "arbBaud": 500000,
+          "dataBaud": 2000000,
+          "customBaud": false,
+          "resistanceEnabled": false,
+          "filterEnabled": false,
+          "filters": []
+        }
+      ],
+      "groupSend": {
+        "periodMs": 200,
+        "repeatCount": -1,
+        "txMode": 0,
+        "items": [
+          {
+            "enabled": true,
+            "channelIndex": 0,
+            "id": 256,
+            "extended": false,
+            "remote": false,
+            "canfd": true,
+            "brs": true,
+            "dlc": 12,
+            "dataHex": "11 22 33 44",
+            "delayMs": 50
+          }
+        ]
+      }
+    }
+  })json");
+  Channel ch;
+  CHECK(!parseChannelDefinition(canBody, ch));
+  CHECK_EQ(ch.type(), ChannelType::CanFd);
+  ch.id = "ch-canfd01";
+  Project p;
+  CHECK(!parseProject(J(kMinimalDoc), p));
+  p.channels.push_back(ch);
+  Project roundtrip;
+  CHECK(!parseProject(toJson(p), roundtrip));
+  CHECK_EQ(toJson(roundtrip).dump(), toJson(p).dump());
+
+  const auto errPath = [&](const Json& body) {
+    Channel out;
+    const auto e = parseChannelDefinition(body, out);
+    return e ? e->path : std::string("<valid>");
+  };
+  CHECK_EQ(errPath(without(canBody, "/settings/portName")), "settings.portName");
+  CHECK_EQ(errPath(with(canBody, "/settings/channels/0/canfdStandard", "nonIso")),
+           "settings.channels[0].canfdStandard");
+  CHECK_EQ(errPath(with(canBody, "/settings/channels/0/workMode", "listenOnly")),
+           "settings.channels[0].workMode");
+  // zlgcan mode allows nonIso and listenOnly without a COM port
+  Json zlgBody = without(canBody, "/settings/portName");
+  zlgBody["settings"]["driverMode"] = "zlgcan";
+  zlgBody["settings"]["channels"][0]["canfdStandard"] = "nonIso";
+  zlgBody["settings"]["channels"][0]["workMode"] = "listenOnly";
+  CHECK(!parseChannelDefinition(zlgBody, ch));
+  // CANFD groupSend remote frame rejected
+  CHECK_EQ(errPath(with(canBody, "/settings/groupSend/items/0/remote", true)),
+           "settings.groupSend.items[0].remote");
 }
 
 EDT_TEST_MAIN()

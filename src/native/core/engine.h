@@ -91,6 +91,12 @@ class Engine {
   ApiResult setModemLines(const std::string& channelId, const Json& body);
   ApiResult send(const std::string& channelId, const Json& body);
   ApiResult modbusRequest(const std::string& channelId, const Json& body);
+  ApiResult sendCanFrame(const std::string& channelId, const Json& body);
+  ApiResult canConfigureSubChannel(const std::string& channelId, const Json& body);
+  ApiResult canControlSubChannel(const std::string& channelId, const Json& body);
+  ApiResult canApplyFilters(const std::string& channelId, const Json& body);
+  ApiResult canSetRepeater(const std::string& channelId, const Json& body);
+  ApiResult canCalculateBaud(const Json& body);
   ApiResult getOperation(const std::string& operationId);
   ApiResult updateSettings(const Json& body);
   ApiResult loadProject(const Json& body);

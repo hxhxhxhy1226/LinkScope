@@ -26,11 +26,15 @@ project::ValidationError forRequest(project::ValidationError e, size_t index) {
 void endPending(Engine::Impl& d, ChannelRuntime& rt, ops::State state, const ops::OpError& err,
                 int64_t nowMono) {
   for (auto it = rt.jobs.begin(); it != rt.jobs.end();) {
-    if (it->type == Job::Type::Send || it->type == Job::Type::Modbus || it->type == Job::Type::Lines) {
+    if (it->type == Job::Type::Send || it->type == Job::Type::Modbus ||
+        it->type == Job::Type::Lines || it->type == Job::Type::CanSend ||
+        it->type == Job::Type::CanSubChannelConfig || it->type == Job::Type::CanSubChannelToggle ||
+        it->type == Job::Type::CanFilters || it->type == Job::Type::CanReset ||
+        it->type == Job::Type::CanRepeater) {
       if (it->opSeq != 0) {
         if (rt.modbusOpSeq == it->opSeq) rt.modbusOpSeq = 0;
-        const std::optional<size_t> count =
-            it->type == Job::Type::Lines ? std::nullopt : std::optional<size_t>(0);
+        const bool byteJob = it->type == Job::Type::Send || it->type == Job::Type::Modbus;
+        const std::optional<size_t> count = byteJob ? std::optional<size_t>(0) : std::nullopt;
         d.opFinish(it->opSeq, state, nullptr, err, count);
       }
       it = rt.jobs.erase(it);
@@ -108,6 +112,7 @@ void Engine::Impl::setState(ChannelRuntime& rt, ChState s, std::optional<hal::Er
   const bool showEndpoint = live && rt.inst && rt.inst->endpointKnown;
   j["endpoint"] = showEndpoint ? endpointJson(rt.inst->endpoint) : Json(nullptr);
   j["modemLines"] = (s == ChState::Running && rt.inst) ? modemLinesJson(*rt.inst) : Json(nullptr);
+  j["can"] = canRuntimeJson(rt);
   emit("channel.state", std::move(j));
 }
 

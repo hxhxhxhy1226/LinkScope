@@ -19,7 +19,7 @@
 
 namespace edt::ops {
 
-enum class Kind { Open, Close, Send, Modbus, ProjectLoad, ProjectSave, SerialLines };
+enum class Kind { Open, Close, Send, Modbus, ProjectLoad, ProjectSave, SerialLines, CanSend, CanControl };
 enum class State { Queued, Running, Succeeded, Failed, Cancelled };
 const char* toString(Kind k);   // "open", "close", "send", "modbus", "projectLoad", "projectSave"
 const char* toString(State s);  // "queued", "running", "succeeded", "failed", "cancelled"

@@ -248,7 +248,12 @@ export function applyEvent(ev) {
       rt.stateReason = ev.stateReason ?? null;
       rt.endpoint = ev.endpoint ?? null;
       rt.modemLines = ev.modemLines ?? null;
-      if (ev.state === 'stopped' || ev.state === 'error') rt.peers = [];
+      if (ev.state === 'stopped' || ev.state === 'error') {
+        rt.peers = [];
+        rt.can = null;
+      } else if ('can' in ev) {
+        rt.can = ev.can ?? null;
+      }
       emit('runtime', ev.channelId);
       break;
     case 'channel.lines':
@@ -282,6 +287,36 @@ export function applyEvent(ev) {
     case 'modbus.frame':
       if (ERROR_FRAME_STATUS.has(ev.status)) recordError(ev.channelId);
       emit('frame', ev);
+      break;
+    case 'can.frame': {
+      const c = S.counters.get(ev.channelId);
+      const byteLen = ev.frameType === 'remote' ? 0 : Number(ev.dlc || 0);
+      if (c) {
+        const n = BigInt(byteLen);
+        if (ev.direction === 'tx') { c.txBytes += n; c.txEvents += 1n; } else { c.rxBytes += n; c.rxEvents += 1n; }
+      }
+      if (ev.direction === 'tx') S.throughput.curTx += byteLen;
+      else S.throughput.curRx += byteLen;
+      recordFrameStamp(ev.channelId);
+      emit('canFrame', ev);
+      emit('counters', ev.channelId);
+      break;
+    }
+    case 'can.status': {
+      if (rt) {
+        rt.can = {
+          ...(rt.can || {}),
+          channelCount: ev.channelCount,
+          subChannels: Array.isArray(ev.subChannels) ? ev.subChannels : [],
+        };
+      }
+      emit('canStatus', ev);
+      emit('runtime', ev.channelId);
+      break;
+    }
+    case 'can.error':
+      recordError(ev.channelId);
+      emit('canError', ev);
       break;
     case 'project.updated': {
       const before = S.selectedChannelId;

@@ -28,6 +28,7 @@
 #include "core/clock.h"
 #include "core/events.h"
 #include "core/json.h"
+#include "hal/can_transport.h"
 #include "hal/transport.h"
 #include "webserver/static_files.h"
 
@@ -516,6 +517,33 @@ void ApiServer::Impl::addRoutes() {
             body["ports"] = std::move(ports);
             writeResult(res, okResult(std::move(body)));
           }));
+  svr.Get("/api/v1/can-devices", route(A::Session, B::None, nullptr, [](Ctx&, Response& res) {
+            Json devs = Json::array();
+            for (const hal::CanDeviceInfo& d : hal::enumerateCanDevices()) {
+              Json item = Json::object();
+              item["vid"] = d.vid;
+              item["pid"] = d.pid;
+              item["portName"] = d.portName;
+              item["friendlyName"] = d.friendlyName;
+              item["modelCode"] = d.modelCode;
+              item["modelName"] = d.modelName;
+              item["channelCount"] = d.channelCount;
+              item["supportsCanFd"] = d.supportsCanFd;
+              item["zlgDeviceType"] = d.zlgDeviceType;
+              item["deviceIndex"] = d.deviceIndex;
+              devs.push_back(std::move(item));
+            }
+            const hal::ZlgDllStatus dll = hal::probeZlgCanDll();
+            Json dllJson = Json::object();
+            dllJson["available"] = dll.available;
+            dllJson["path"] = dll.path;
+            dllJson["message"] = dll.message;
+            Json body = Json::object();
+            body["devices"] = std::move(devs);
+            body["zlgDll"] = std::move(dllJson);
+            writeResult(res, okResult(std::move(body)));
+          }));
+  svr.Post("/api/v1/can/calc-baud", withBody(&E::canCalculateBaud));
   svr.Post("/api/v1/channels", withBody(&E::createChannel));
   svr.Put("/api/v1/channels/:id", withIdBody(&E::updateChannel));
   svr.Delete("/api/v1/channels/:id",
@@ -529,6 +557,11 @@ void ApiServer::Impl::addRoutes() {
   svr.Post("/api/v1/channels/:id/lines", withIdBody(&E::setModemLines));
   svr.Post("/api/v1/channels/:id/send", withIdBody(&E::send));
   svr.Post("/api/v1/channels/:id/modbus/requests", withIdBody(&E::modbusRequest));
+  svr.Post("/api/v1/channels/:id/can/send", withIdBody(&E::sendCanFrame));
+  svr.Post("/api/v1/channels/:id/can/subchannel", withIdBody(&E::canConfigureSubChannel));
+  svr.Post("/api/v1/channels/:id/can/control", withIdBody(&E::canControlSubChannel));
+  svr.Post("/api/v1/channels/:id/can/filters", withIdBody(&E::canApplyFilters));
+  svr.Post("/api/v1/channels/:id/can/repeater", withIdBody(&E::canSetRepeater));
   svr.Get("/api/v1/operations/:id", withId(&E::getOperation, B::None));
   svr.Post("/api/v1/events-ticket", route(A::Session, B::Required, nullptr,
                                           [this](Ctx& c, Response& res) { issueTicket(c, res); }));

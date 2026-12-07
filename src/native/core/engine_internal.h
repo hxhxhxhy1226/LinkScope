@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "core/engine.h"
+#include "hal/can_transport.h"
 #include "protocol/modbus.h"
 
 namespace edt::engine {
@@ -63,6 +64,8 @@ class SinkProxy final : public hal::Sink {
   void onPeerDisconnected(uint64_t peerId, const hal::Error& reason, int64_t monoUs) override;
   void onPeerRejected(const hal::Peer& peer, const hal::Error& reason, int64_t monoUs) override;
   void onLineError(const std::vector<std::string>& errors, int64_t monoUs) override;
+  void onCanFrame(const hal::CanFrameEvent& ev, int64_t monoUs) override;
+  void onCanStatus(const hal::CanDeviceStatus& status, int64_t monoUs) override;
   void onStopped(bool orderly, const hal::Error& reason, int64_t monoUs) override;
 
  private:
@@ -100,10 +103,35 @@ struct Instance {
   uint16_t txnTid = 0;
   std::vector<uint8_t> txnAdu;
   int64_t txnWrittenUs = 0;
+
+  struct CanRuntimeState {
+    bool active = false;
+    std::string driverMode;
+    uint8_t channelCount = 1;
+    hal::CanDeviceHardwareInfo hardwareInfo;
+    hal::CanDeviceStatus status;
+    hal::CanRepeaterMode repeaterMode = hal::CanRepeaterMode::Disabled;
+    std::array<zqwl::BusState, 4> lastBusState{};
+    std::array<uint8_t, 4> lastTec{};
+    std::array<uint8_t, 4> lastRec{};
+  } can;
 };
 
 struct Job {
-  enum class Type { Open, Close, Send, Modbus, Reap, Lines };
+  enum class Type {
+    Open,
+    Close,
+    Send,
+    Modbus,
+    Reap,
+    Lines,
+    CanSend,
+    CanSubChannelConfig,
+    CanSubChannelToggle,
+    CanFilters,
+    CanReset,
+    CanRepeater,
+  };
   Type type = Type::Open;
   uint64_t opSeq = 0;              // 0: no operation (shutdown close, reap)
   project::Channel channel;        // Open
@@ -114,6 +142,15 @@ struct Job {
   int64_t timeoutUs = 0;           // Modbus
   int64_t maxResponseUs = 0;       // Modbus, 0 = none
   std::unique_ptr<Instance> instance;  // Reap
+  zqwl::CanFrame canFrame;
+  uint8_t canSubChannel = 0;
+  bool canEnabled = false;
+  bool canSaveToFlash = false;
+  bool canFilterEnabled = false;
+  bool canAllSubChannels = false;
+  project::CanSubChannelConfig canSubConfig;
+  std::vector<project::CanFilterRule> canFilters;
+  hal::CanRepeaterMode canRepeaterMode = hal::CanRepeaterMode::Disabled;
 };
 
 struct ChannelRuntime {
@@ -234,6 +271,7 @@ struct Engine::Impl {
 
   // ---- JSON (mu held) ----
   Json channelJson(const ChannelRuntime& rt) const;
+  Json canRuntimeJson(const ChannelRuntime& rt) const;
   Json channelsJson() const;
   Json projectUpdated(const char* cause, const std::string& channelId) const;
   Json snapshotLocked(int64_t sessionExpiresAtUs) const;
@@ -263,6 +301,12 @@ struct Engine::Impl {
   void runSend(ChannelRuntime& rt, Job& job, std::unique_lock<std::mutex>& lock);
   void runLines(ChannelRuntime& rt, Job& job, std::unique_lock<std::mutex>& lock);
   void runModbus(ChannelRuntime& rt, Job& job, std::unique_lock<std::mutex>& lock);
+  void runCanSend(ChannelRuntime& rt, Job& job, std::unique_lock<std::mutex>& lock);
+  void runCanSubChannelConfig(ChannelRuntime& rt, Job& job, std::unique_lock<std::mutex>& lock);
+  void runCanSubChannelToggle(ChannelRuntime& rt, Job& job, std::unique_lock<std::mutex>& lock);
+  void runCanFilters(ChannelRuntime& rt, Job& job, std::unique_lock<std::mutex>& lock);
+  void runCanReset(ChannelRuntime& rt, Job& job, std::unique_lock<std::mutex>& lock);
+  void runCanRepeater(ChannelRuntime& rt, Job& job, std::unique_lock<std::mutex>& lock);
   void setupFraming(ChannelRuntime& rt, Instance& inst, const project::Channel& ch);
 
   // ---- stream handling (engine_sink.cpp, mu held) ----
@@ -289,6 +333,11 @@ struct Engine::Impl {
                           int64_t monoUs);
   void onPeerRejected(ChannelRuntime& rt, Instance& inst, const hal::Peer& peer, const hal::Error& reason);
   void onLineError(ChannelRuntime& rt, Instance& inst, const std::vector<std::string>& errors);
+  void onCanFrame(ChannelRuntime& rt, Instance& inst, const hal::CanFrameEvent& ev, int64_t monoUs);
+  void onCanStatus(ChannelRuntime& rt, Instance& inst, const hal::CanDeviceStatus& status,
+                   int64_t monoUs);
+  void emitCanFrameEvent(ChannelRuntime& rt, const hal::CanFrameEvent& ev,
+                         const std::string& operationId);
   void onStopped(ChannelRuntime& rt, Instance& inst, bool orderly, const hal::Error& reason, int64_t monoUs);
 
   // ---- project worker (engine_project.cpp) ----

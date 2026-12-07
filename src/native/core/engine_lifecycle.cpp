@@ -98,6 +98,12 @@ void Engine::Impl::workerLoop(ChannelRuntime* rt) {
         case Job::Type::Modbus: runModbus(*rt, job, lock); break;
         case Job::Type::Reap: runReap(*rt, job, lock); break;
         case Job::Type::Lines: runLines(*rt, job, lock); break;
+        case Job::Type::CanSend: runCanSend(*rt, job, lock); break;
+        case Job::Type::CanSubChannelConfig: runCanSubChannelConfig(*rt, job, lock); break;
+        case Job::Type::CanSubChannelToggle: runCanSubChannelToggle(*rt, job, lock); break;
+        case Job::Type::CanFilters: runCanFilters(*rt, job, lock); break;
+        case Job::Type::CanReset: runCanReset(*rt, job, lock); break;
+        case Job::Type::CanRepeater: runCanRepeater(*rt, job, lock); break;
       }
     } catch (...) {
       if (!lock.owns_lock()) lock.lock();
@@ -167,8 +173,20 @@ void Engine::Impl::runOpen(ChannelRuntime& rt, Job& job, std::unique_lock<std::m
     inst->rtsControllable = serial->flowControl != project::FlowControl::Hardware;
     inst->rts = inst->rtsControllable;
   }
+  if (const auto* can = std::get_if<project::CanFdSettings>(&job.channel.settings)) {
+    inst->can.active = true;
+    inst->can.driverMode = can->driverMode;
+    inst->can.channelCount = can->channelCount;
+    if (hal::CanTransport* ct = inst->transport->asCanTransport()) {
+      inst->can.hardwareInfo = ct->deviceInfo();
+      inst->can.status = ct->latestStatus();
+      inst->can.repeaterMode = ct->repeaterMode();
+    }
+  }
   const auto* rtt = std::get_if<project::JLinkRttSettings>(&job.channel.settings);
-  inst->endpointKnown = inst->type != project::ChannelType::Serial && (!rtt || rtt->mode == "bridge");
+  inst->endpointKnown = inst->type != project::ChannelType::Serial &&
+                        inst->type != project::ChannelType::CanFd &&
+                        (!rtt || rtt->mode == "bridge");
   if (inst->endpointKnown) inst->endpoint = std::move(ep);
   setupFraming(rt, *inst, job.channel);
   inst->proxy = std::make_unique<SinkProxy>(this, rt.id, inst->generation);
@@ -273,6 +291,7 @@ void Engine::Impl::setupFraming(ChannelRuntime&, Instance& inst, const project::
       break;
     case project::ChannelType::Udp:
     case project::ChannelType::JLinkRtt:
+    case project::ChannelType::CanFd:
       break;
   }
 }

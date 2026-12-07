@@ -13,6 +13,7 @@ import { initTerminal } from './terminal.js';
 import { initSendbar } from './sendbar.js';
 import { initChannels } from './channels.js';
 import { initChannelDialog } from './channel-dialog.js';
+import { initCan } from './can.js';
 import { initModbus } from './modbus.js';
 import { initModbusFrames } from './modbus-frames.js';
 import { initAnalysis } from './analysis.js';
@@ -25,9 +26,10 @@ import { initWaveform } from './waveform.js';
 const launchCode = location.hash.length > 1 ? location.hash.slice(1) : '';
 if (location.hash) history.replaceState(null, '', location.pathname + location.search);
 
-const VIEWS = ['terminal', 'modbus', 'waveform', 'analysis', 'settings'];
+const VIEWS = ['terminal', 'can', 'modbus', 'waveform', 'analysis', 'settings'];
 const PAGEBAR_META = {
   terminal: { title: '实时数据终端', sub: null },
+  can: { title: 'CAN / CANFD 调试工作台', sub: null },
   modbus: { title: 'Modbus 主站调试', sub: null },
   waveform: { title: '实时波形示波器', sub: 'VOFA+ FireWater / JustFloat / 自定义帧' },
   analysis: { title: '通讯数据分析', sub: '全局吞吐与通道统计' },
@@ -243,8 +245,10 @@ function initShell() {
 
   for (const v of VIEWS) $(`nav-${v}`).addEventListener('click', () => show(v, narrow.matches));
   on('view', (v) => show(v, true));
-  on('channelActivate', () => {
-    if (activeView === 'analysis' || activeView === 'settings') show('terminal', false);
+  on('channelActivate', (id) => {
+    const ch = channelById(id || S.selectedChannelId);
+    if (ch && ch.type === 'canFd') show('can', false);
+    else if (activeView === 'can' || activeView === 'analysis' || activeView === 'settings') show('terminal', false);
   });
   $('btn-menu').addEventListener('click', () => setDrawer(!document.body.classList.contains('drawer-open')));
   $('btn-drawer-close').addEventListener('click', () => setDrawer(false));
@@ -253,6 +257,11 @@ function initShell() {
   document.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k' && !document.querySelector('dialog[open]')) {
       e.preventDefault();
+      if (activeView === 'can') {
+        const canSearch = $('can-flt-id');
+        if (canSearch) { canSearch.focus(); canSearch.select(); }
+        return;
+      }
       if (activeView !== 'terminal') show('terminal', false);
       const search = $('filter-search');
       if (search) { search.focus(); search.select(); }
@@ -329,6 +338,7 @@ initTerminal();
 initSendbar();
 initChannels();
 initChannelDialog();
+initCan();
 initModbus();
 initModbusFrames();
 initAnalysis();

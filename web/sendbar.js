@@ -35,7 +35,7 @@ export function evaluateTargetBytes(n, { target = captureSendTarget(), ignorePos
   if (automationTask?.active && automationTask !== task) return no('自动发送任务进行中，请先停止');
   if (task && (task !== automationTask || !task.active)) return no('发送任务已停止');
   if (!ch) return no(DISABLED.noChannel);
-  if (!S.capabilities.rawSend?.[ch.type]) return no(DISABLED.unsupported);
+  if (!S.capabilities.rawSend?.[ch.type]) return no(ch.type === 'canFd' ? 'CAN 通道请在左侧“CAN”工作台收发帧' : DISABLED.unsupported);
   const rt = runtime(ch.id);
   if (!rt || rt.state !== 'running') return no(DISABLED.notRunning);
   if (ch.type === 'tcpServer' && (!target.peerId || !rt.peers.some(p => p.peerId === target.peerId))) return no(DISABLED.needPeer);

@@ -322,7 +322,7 @@ try {
     rttPort = rttPeerServer.address().port;
     await page.locator('#btn-add-channel').click();
     await page.locator('#ch-step1').waitFor({ state: 'visible' });
-    assert.equal(await page.locator('#ch-type-grid .type-card').count(), 5);
+    assert.equal(await page.locator('#ch-type-grid .type-card').count(), 6);
     await page.screenshot({ path: path.join(output, 'channel-dialog-step1-light.png') });
     await page.locator('#ch-type-grid .type-card[data-type="jlinkRtt"]').click();
     await page.locator('#ch-next').click();

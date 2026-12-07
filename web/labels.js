@@ -1,16 +1,25 @@
 // labels.js: page wording & crisp vector icon shapes (docs/API.md §10 status table, §13).
 // Every status is shown as an icon plus text; icons are decorative (aria-hidden) and
 // never the sole visual cue.
+import { fmtBaudShort, findCanDeviceType } from './can-common.js';
 
 export const STATE_TEXT = { stopped: '未连接', opening: '正在连接', running: '已连接', error: '连接异常', closing: '正在断开' };
 export const STATE_ICON = { stopped: '○', opening: '◔', running: '●', error: '!', closing: '◕' };
-export const TYPE_TEXT = { serial: '串口', jlinkRtt: 'J-Link RTT', tcpClient: 'TCP 客户端', tcpServer: 'TCP 服务器', udp: 'UDP' };
+export const TYPE_TEXT = {
+  serial: '串口',
+  jlinkRtt: 'J-Link RTT',
+  tcpClient: 'TCP 客户端',
+  tcpServer: 'TCP 服务器',
+  udp: 'UDP',
+  canFd: 'CAN / CANFD',
+};
 export const TYPE_DESC = {
   serial: 'UART / RS485 物理串口',
   jlinkRtt: '调试器实时传输 · 通道 0',
   tcpClient: '主动连接远程服务器',
   tcpServer: '本机监听多客户端连接',
   udp: '无连接数据报 · 保留边界',
+  canFd: 'ZQWL USB-CANFD 1/2/4 通道',
 };
 
 // Exact LinkScope / Lucide 24x24 vector icon geometries
@@ -34,6 +43,11 @@ export const TYPE_ICON_SHAPES = {
   udp: [
     ['circle', { cx: 12, cy: 12, r: 9.5 }],
     ['path', { d: 'M2.5 12h19M12 2.5a15 15 0 0 1 0 19M12 2.5a15 15 0 0 0 0 19' }],
+  ],
+  canFd: [
+    ['path', { d: 'M3 8h18M3 16h18M7 8v8M17 8v8' }],
+    ['rect', { x: 4.5, y: 4.5, width: 5, height: 3.5, rx: 1 }],
+    ['rect', { x: 14.5, y: 16, width: 5, height: 3.5, rx: 1 }],
   ],
 };
 
@@ -116,6 +130,8 @@ export const NEXT_STEP = {
   address_in_use: '本地地址已被占用：换一个端口或关闭占用程序。',
   address_not_available: '本机没有该地址：编辑通道修改本地地址。',
   close_timeout: '关闭超时：再次点“关闭”清理状态。',
+  zlg_dll_not_found: '未找到 64 位 zlgcan.dll：将 zlgcan.dll 放入程序目录 drivers 文件夹，或编辑通道改用原生串口协议模式。',
+  zlg_dll_load_failed: 'zlgcan.dll 加载失败：确认其为 64 位版本且依赖完整，或切换原生串口协议模式。',
 };
 
 export const UNSUPPORTED_CAPS = [
@@ -140,6 +156,18 @@ export function channelSummary(ch) {
     case 'tcpClient': return hostPort(s.host, s.port);
     case 'tcpServer': return `监听 ${hostPort(s.localAddress, s.localPort)}`;
     case 'udp': return `${hostPort(s.localAddress, s.localPort)} → ${s.remoteAddress ? hostPort(s.remoteAddress, s.remotePort) : '无远端'}`;
+    case 'canFd': {
+      const ch0 = Array.isArray(s.channels) ? s.channels[0] : null;
+      const head = s.driverMode === 'zlgcan'
+        ? `zlgcan #${s.deviceIndex ?? 0}`
+        : (s.portName || 'CAN');
+      const baud = ch0
+        ? (ch0.protocol === 'canfd'
+          ? `CANFD ${fmtBaudShort(ch0.arbBaud)}/${fmtBaudShort(ch0.dataBaud)}`
+          : `CAN ${fmtBaudShort(ch0.arbBaud)}`)
+        : 'CANFD';
+      return `${head} · ${s.channelCount || 1}ch · ${baud}`;
+    }
     default: return '';
   }
 }
@@ -160,6 +188,15 @@ export function channelChips(ch) {
       return [`监听 ${hostPort(s.localAddress, s.localPort)}`];
     case 'udp':
       return [`${hostPort(s.localAddress, s.localPort)} → ${s.remoteAddress ? hostPort(s.remoteAddress, s.remotePort) : '仅接收'}`];
+    case 'canFd': {
+      const spec = findCanDeviceType(s.deviceType);
+      const ch0 = Array.isArray(s.channels) ? s.channels[0] : null;
+      return [
+        spec ? spec.code : `类型 ${s.deviceType}`,
+        s.driverMode === 'zlgcan' ? `zlgcan #${s.deviceIndex ?? 0}` : (s.portName || ''),
+        ch0 ? (ch0.protocol === 'canfd' ? `${fmtBaudShort(ch0.arbBaud)}/${fmtBaudShort(ch0.dataBaud)}` : fmtBaudShort(ch0.arbBaud)) : '',
+      ].filter(Boolean);
+    }
     default:
       return [];
   }
