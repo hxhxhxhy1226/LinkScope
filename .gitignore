@@ -4,6 +4,7 @@
 /out/
 /dist/
 /release/
+/releases/
 
 # Compiled artifacts & local test outputs
 *.exe
@@ -14,9 +15,16 @@
 *.pdb
 *.ilk
 *.zip
+*.log
+
+# Local CMake user overrides
+CMakeUserPresets.json
 
 # Editor & OS clutter
+/.vs/
 /.vscode/
 /.idea/
+*.user
+*.suo
 .DS_Store
 Thumbs.db
