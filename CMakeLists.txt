@@ -11,7 +11,7 @@ endif()
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
-if(MSVC)
+if(MSVC OR CMAKE_CXX_SIMULATE_ID STREQUAL "MSVC")
   set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
@@ -65,6 +65,9 @@ if(MINGW)
   set(EDT_STATIC_FLAGS -static -static-libgcc -static-libstdc++)
 elseif(MSVC)
   target_compile_options(edt_lib PUBLIC "$<$<COMPILE_LANGUAGE:CXX>:/utf-8;/W3;/EHsc>")
+elseif(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+  target_compile_options(edt_lib PUBLIC
+    "$<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wno-unused-parameter>")
 endif()
 
 # Program entry, notification-area icon and file dialogs. app.rc embeds app.manifest
@@ -81,6 +84,11 @@ if(EDT_APP_SOURCES)
   target_link_options(EmbeddedDebugTerminal PRIVATE ${EDT_STATIC_FLAGS})
   if(MINGW)
     target_link_options(EmbeddedDebugTerminal PRIVATE -municode)  # wWinMain
+  elseif(MSVC)
+    # app.rc already embeds app.manifest as resource ID 1; disable linker manifest to avoid CVT1100.
+    target_link_options(EmbeddedDebugTerminal PRIVATE /MANIFEST:NO)
+  elseif(CMAKE_CXX_SIMULATE_ID STREQUAL "MSVC")
+    target_link_options(EmbeddedDebugTerminal PRIVATE -Wl,/MANIFEST:NO)
   endif()
 
   # The page is located next to the executable (GetModuleFileNameW), so copy it
@@ -113,6 +121,9 @@ if(EDT_APP_SOURCES)
   install(FILES ${CMAKE_SOURCE_DIR}/third_party/zqwl/x64/zlgcan.dll
           DESTINATION drivers)
   install(FILES ${CMAKE_SOURCE_DIR}/README.md DESTINATION .)
+  if(EXISTS ${CMAKE_SOURCE_DIR}/LICENSE)
+    install(FILES ${CMAKE_SOURCE_DIR}/LICENSE DESTINATION .)
+  endif()
   install(FILES ${CMAKE_SOURCE_DIR}/docs/GETTING_STARTED.md
                 ${CMAKE_SOURCE_DIR}/docs/ARCHITECTURE.md
                 ${CMAKE_SOURCE_DIR}/docs/API.md
@@ -150,7 +161,7 @@ foreach(src IN LISTS EDT_TEST_SOURCES)
   target_link_options(${name} PRIVATE ${EDT_STATIC_FLAGS})
   add_test(NAME ${name} COMMAND ${name})
   set_tests_properties(${name} PROPERTIES TIMEOUT 240
-    ENVIRONMENT "EDT_SOURCE_DIR=${CMAKE_SOURCE_DIR};EDT_WEB_ROOT=${CMAKE_SOURCE_DIR}/web")
+    ENVIRONMENT "EDT_SOURCE_DIR=${CMAKE_SOURCE_DIR};EDT_WEB_ROOT=${CMAKE_SOURCE_DIR}/web;EDT_TEST_TMP_DIR=${CMAKE_BINARY_DIR}/test-tmp")
 endforeach()
 
 # A separate process serves the RTT socket for USB lifecycle tests. The child

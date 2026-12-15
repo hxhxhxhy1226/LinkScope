@@ -36,16 +36,20 @@ struct WorkspaceFiles {
   std::vector<fs::path> files;
 
   WorkspaceFiles() {
-    wchar_t source[32768];
-    const DWORD count = GetEnvironmentVariableW(L"EDT_SOURCE_DIR", source, 32768);
-    const fs::path root = fs::weakly_canonical(count > 0 && count < 32768
-        ? fs::path(std::wstring(source, count)) : fs::path(__FILE__).parent_path().parent_path());
-    const fs::path parent = root / "build-agents";
+    wchar_t tmpEnv[32768];
+    const DWORD tmpCount = GetEnvironmentVariableW(L"EDT_TEST_TMP_DIR", tmpEnv, 32768);
+    fs::path parent;
+    if (tmpCount > 0 && tmpCount < 32768) {
+      parent = fs::path(std::wstring(tmpEnv, tmpCount));
+    } else {
+      parent = fs::temp_directory_path() / "edt-test-tmp";
+    }
     fs::create_directories(parent);
+    parent = fs::weakly_canonical(parent);
     directory = parent / ("test-engine-project-" + std::to_string(GetCurrentProcessId())
                            + "-" + std::to_string(clock::monotonicUs()));
     CHECK(fs::create_directory(directory));
-    CHECK_EQ(fs::weakly_canonical(directory).parent_path(), fs::weakly_canonical(parent));
+    CHECK_EQ(fs::weakly_canonical(directory).parent_path(), parent);
   }
 
   ~WorkspaceFiles() {
