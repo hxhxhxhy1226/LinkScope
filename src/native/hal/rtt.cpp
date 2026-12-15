@@ -22,8 +22,11 @@
 #include <cctype>
 #include <filesystem>
 #include <memory>
+#include <mutex>
+#include <set>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -775,6 +778,318 @@ std::wstring detail::findInstalledJLinkCommander() {
 std::unique_ptr<Transport> makeJLinkRttTransport(const project::JLinkRttSettings& s) {
   if (s.mode == "bridge") return std::make_unique<BridgeRttTransport>(s);
   return detail::makeUsbRttTransport(s, registeredCommander());
+}
+
+namespace {
+
+struct JLinkAreaInfo {
+  uint32_t Addr;
+  uint32_t Size;
+};
+
+struct JLinkRawDeviceInfo {
+  uint32_t SizeOfStruct;
+  const char* sName;
+  uint32_t CoreId;
+  uint32_t FlashAddr;
+  uint32_t RAMAddr;
+  char EndianMode;
+  uint32_t FlashSize;
+  uint32_t RAMSize;
+  const char* sManu;
+  JLinkAreaInfo aFlashArea[32];
+  JLinkAreaInfo aRAMArea[32];
+  uint32_t Core;
+};
+
+using FnDeviceGetInfo = int(__cdecl*)(int DevIndex, JLinkRawDeviceInfo* pDeviceInfo);
+
+bool isValidSingleTokenDevice(std::string_view s) {
+  if (s.empty() || s.size() > 128) return false;
+  const unsigned char first = static_cast<unsigned char>(s[0]);
+  if (!std::isalnum(first)) return false;
+  for (const char ch : s) {
+    const unsigned char u = static_cast<unsigned char>(ch);
+    if (!std::isalnum(u) && ch != '_' && ch != '.' && ch != '+' && ch != '-') return false;
+  }
+  return true;
+}
+
+std::string coreNameForId(uint32_t core, const std::unordered_map<uint32_t, std::string>& dynamicNames) {
+  switch (core) {
+    case 0x010000FFu: return "Cortex-M1";
+    case 0x030000FFu: return "Cortex-M3";
+    case 0x060000FFu: return "Cortex-M0/M0+";
+    case 0x060100FFu: return "Cortex-M23";
+    case 0x0E0000FFu: return "Cortex-M4";
+    case 0x0E0100FFu: return "Cortex-M7";
+    case 0x0E0200FFu: return "Cortex-M33";
+    case 0x0E0300FFu: return "Cortex-M55";
+    case 0x0E0400FFu: return "STAR-MC1";
+    case 0x0E0500FFu: return "Cortex-M85";
+    case 0x0E0600FFu: return "Cortex-M52";
+    case 0x0E0700FFu: return "STAR-MC3";
+    case 0x0C0000FFu: return "Cortex-R4";
+    case 0x0C0100FFu: return "Cortex-R5";
+    case 0x0C0300FFu: return "Cortex-R7";
+    case 0x0C0200FFu: return "Cortex-R8";
+    case 0x1404FFFFu: return "Cortex-R52";
+    case 0x0F0000FFu: return "Cortex-A5";
+    case 0x080800FFu: return "Cortex-A7";
+    case 0x080000FFu: return "Cortex-A8";
+    case 0x080900FFu: return "Cortex-A9";
+    case 0x080A00FFu: return "Cortex-A12";
+    case 0x080B00FFu: return "Cortex-A15";
+    case 0x080C00FFu: return "Cortex-A17";
+    case 0x1406FFFFu: return "Cortex-A32";
+    case 0x1403FFFFu: return "Cortex-A35";
+    case 0x1400FFFFu: return "Cortex-A53";
+    case 0x1405FFFFu: return "Cortex-A55";
+    case 0x1401FFFFu: return "Cortex-A57";
+    case 0x1402FFFFu: return "Cortex-A72";
+    case 0x1407FFFFu: return "Cortex-A76";
+    case 0x1300FFFFu: return "RV64";
+    case 0x13FFFFFFu: return "RISC-V";
+    default: break;
+  }
+  if (const auto it = dynamicNames.find(core); it != dynamicNames.end()) return it->second;
+  switch (core >> 24) {
+    case 0x07u: return "ARM7";
+    case 0x09u: return "ARM9";
+    case 0x0Bu: return "ARM11";
+    case 0x0Du: return "Renesas RX";
+    case 0x10u: return "PowerPC";
+    case 0x11u: return "PIC32";
+    case 0x12u: return "8051";
+    case 0x13u: return "RISC-V";
+    case 0x16u: return "DSP";
+    default: return "Other";
+  }
+}
+
+std::vector<JLinkDeviceInfo> builtinJLinkDevices() {
+  return {
+      {"ArteryTek", "AT32F403ACGT7", "Cortex-M4", 1024, 96},
+      {"ArteryTek", "AT32F435ZMT7", "Cortex-M4", 4032, 384},
+      {"Espressif", "ESP32-C3", "RISC-V", 4096, 400},
+      {"Geehy", "APM32F103CB", "Cortex-M3", 128, 20},
+      {"Geehy", "APM32F407VG", "Cortex-M4", 1024, 192},
+      {"GigaDevice", "GD32F103C8", "Cortex-M3", 64, 20},
+      {"GigaDevice", "GD32F303RC", "Cortex-M4", 256, 48},
+      {"GigaDevice", "GD32F407VG", "Cortex-M4", 1024, 192},
+      {"GigaDevice", "GD32H759IM", "Cortex-M7", 3840, 1024},
+      {"Infineon", "XMC4500-1024", "Cortex-M4", 1024, 160},
+      {"Microchip", "ATSAME54P20A", "Cortex-M4", 1024, 256},
+      {"Nations", "N32G455REL7", "Cortex-M4", 512, 144},
+      {"Nordic Semi", "nRF52832_xxAA", "Cortex-M4", 512, 64},
+      {"Nordic Semi", "nRF52840_xxAA", "Cortex-M4", 1024, 256},
+      {"Nordic Semi", "nRF5340_xxAA_APP", "Cortex-M33", 1024, 512},
+      {"NXP", "LPC1768", "Cortex-M3", 512, 64},
+      {"NXP", "MIMXRT1062xxx6A", "Cortex-M7", 0, 1024},
+      {"Raspberry Pi", "RP2040", "Cortex-M0/M0+", 0, 264},
+      {"Renesas", "R7FA6M5BH", "Cortex-M33", 2048, 512},
+      {"ST", "STM32C031C6", "Cortex-M0/M0+", 32, 12},
+      {"ST", "STM32F030C8", "Cortex-M0/M0+", 64, 8},
+      {"ST", "STM32F103C8", "Cortex-M3", 64, 20},
+      {"ST", "STM32F103CB", "Cortex-M3", 128, 20},
+      {"ST", "STM32F103RC", "Cortex-M3", 256, 48},
+      {"ST", "STM32F103ZE", "Cortex-M3", 512, 64},
+      {"ST", "STM32F401CC", "Cortex-M4", 256, 64},
+      {"ST", "STM32F405RG", "Cortex-M4", 1024, 192},
+      {"ST", "STM32F407VG", "Cortex-M4", 1024, 192},
+      {"ST", "STM32F407ZG", "Cortex-M4", 1024, 192},
+      {"ST", "STM32F411CE", "Cortex-M4", 512, 128},
+      {"ST", "STM32F429IG", "Cortex-M4", 1024, 256},
+      {"ST", "STM32G070RB", "Cortex-M0/M0+", 128, 36},
+      {"ST", "STM32G431CB", "Cortex-M4", 128, 32},
+      {"ST", "STM32G474RE", "Cortex-M4", 512, 128},
+      {"ST", "STM32H723ZG", "Cortex-M7", 1024, 564},
+      {"ST", "STM32H743VI", "Cortex-M7", 2048, 1024},
+      {"ST", "STM32H750VB", "Cortex-M7", 128, 1024},
+      {"ST", "STM32L476RG", "Cortex-M4", 1024, 128},
+      {"ST", "STM32U575VI", "Cortex-M33", 2048, 786},
+      {"TI", "MSPM0G3507", "Cortex-M0/M0+", 128, 32},
+      {"TI", "TM4C123GH6PM", "Cortex-M4", 256, 32},
+  };
+}
+
+struct CachedDeviceDb {
+  bool loaded = false;
+  std::string source = "builtin";
+  std::vector<JLinkDeviceInfo> all;
+  std::vector<std::string> manufacturers;
+  std::vector<std::string> cores;
+};
+
+void buildCatalogIndex(CachedDeviceDb& db) {
+  std::sort(db.all.begin(), db.all.end(), [](const JLinkDeviceInfo& a, const JLinkDeviceInfo& b) {
+    if (a.manufacturer != b.manufacturer) return a.manufacturer < b.manufacturer;
+    return a.name < b.name;
+  });
+  std::set<std::string> manus, cores;
+  for (const auto& d : db.all) {
+    if (!d.manufacturer.empty()) manus.insert(d.manufacturer);
+    if (!d.core.empty()) cores.insert(d.core);
+  }
+  db.manufacturers.assign(manus.begin(), manus.end());
+  db.cores.assign(cores.begin(), cores.end());
+}
+
+bool loadFromInstalledJLinkDll(CachedDeviceDb& db) {
+  const std::wstring exe = registeredCommander();
+  if (exe.empty()) return false;
+  const std::filesystem::path dllPath = std::filesystem::path(exe).parent_path() / L"JLink_x64.dll";
+  if (!fileExists(dllPath)) return false;
+
+  HMODULE mod = LoadLibraryExW(dllPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+  if (!mod) return false;
+
+  struct LibGuard {
+    HMODULE m;
+    ~LibGuard() { if (m) FreeLibrary(m); }
+  } guard{mod};
+
+  const auto getInfo = reinterpret_cast<FnDeviceGetInfo>(
+      reinterpret_cast<void*>(GetProcAddress(mod, "JLINKARM_DEVICE_GetInfo")));
+  if (!getInfo) return false;
+
+  const int total = getInfo(-1, nullptr);
+  if (total <= 0 || total > 200000) return false;
+
+  std::unordered_map<uint32_t, std::string> dynamicCoreNames;
+  std::vector<JLinkDeviceInfo> rows;
+  rows.reserve(static_cast<size_t>(total));
+
+  // Pass 1: collect generic "Unspecified" entries for human-readable core fallback names,
+  // and gather all valid single-token devices.
+  struct RawItem {
+    std::string manu;
+    std::string name;
+    uint32_t core;
+    uint32_t flashKB;
+    uint32_t ramKB;
+  };
+  std::vector<RawItem> raw;
+  raw.reserve(static_cast<size_t>(total));
+
+  for (int i = 0; i < total; ++i) {
+    JLinkRawDeviceInfo info{};
+    info.SizeOfStruct = sizeof(JLinkRawDeviceInfo);
+    if (getInfo(i, &info) != 0 || !info.sName) continue;
+    std::string_view name(info.sName);
+    std::string_view manu = info.sManu ? std::string_view(info.sManu) : std::string_view();
+    if (manu == "Unspecified" && !name.empty() && name.size() <= 32) {
+      dynamicCoreNames.try_emplace(info.Core, std::string(name));
+    }
+    if (!isValidSingleTokenDevice(name)) continue;
+    raw.push_back({std::string(manu.empty() ? "Other" : manu), std::string(name), info.Core,
+                   info.FlashSize / 1024u, info.RAMSize / 1024u});
+  }
+  if (raw.empty()) return false;
+
+  for (auto& r : raw) {
+    rows.push_back({std::move(r.manu), std::move(r.name), coreNameForId(r.core, dynamicCoreNames),
+                    r.flashKB, r.ramKB});
+  }
+  db.source = "jlink_dll";
+  db.all = std::move(rows);
+  buildCatalogIndex(db);
+  return true;
+}
+
+const CachedDeviceDb& getDeviceDb() {
+  static std::mutex mu;
+  static CachedDeviceDb db;
+  std::lock_guard<std::mutex> lock(mu);
+  if (!db.loaded) {
+    try {
+      if (!loadFromInstalledJLinkDll(db)) {
+        db.source = "builtin";
+        db.all = builtinJLinkDevices();
+        buildCatalogIndex(db);
+      }
+    } catch (...) {
+      db.source = "builtin";
+      db.all = builtinJLinkDevices();
+      buildCatalogIndex(db);
+    }
+    db.loaded = true;
+  }
+  return db;
+}
+
+bool startsWithIgnoreCase(std::string_view s, std::string_view prefix) {
+  if (prefix.empty() || s.size() < prefix.size()) return false;
+  for (size_t i = 0; i < prefix.size(); ++i) {
+    if (std::tolower(static_cast<unsigned char>(s[i])) !=
+        std::tolower(static_cast<unsigned char>(prefix[i]))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::vector<std::string_view> splitTokens(std::string_view s) {
+  std::vector<std::string_view> out;
+  size_t i = 0;
+  while (i < s.size()) {
+    while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+    const size_t start = i;
+    while (i < s.size() && !std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+    if (i > start) out.push_back(s.substr(start, i - start));
+  }
+  return out;
+}
+
+}  // namespace
+
+JLinkDeviceCatalog queryJLinkDevices(std::string_view manufacturer,
+                                     std::string_view core,
+                                     std::string_view query,
+                                     size_t limit) {
+  const CachedDeviceDb& db = getDeviceDb();
+  JLinkDeviceCatalog out;
+  out.source = db.source;
+  out.total = db.all.size();
+  out.manufacturers = db.manufacturers;
+  out.cores = db.cores;
+
+  const size_t cap = std::max<size_t>(1, std::min<size_t>(500, limit));
+  const std::vector<std::string_view> tokens = splitTokens(query);
+
+  std::vector<const JLinkDeviceInfo*> prefixHits;
+  std::vector<const JLinkDeviceInfo*> otherHits;
+  for (const auto& d : db.all) {
+    if (!manufacturer.empty() && d.manufacturer != manufacturer) continue;
+    if (!core.empty() && d.core != core) continue;
+    bool ok = true;
+    for (const std::string_view tok : tokens) {
+      if (!containsIgnoreCase(d.name, tok) &&
+          !containsIgnoreCase(d.manufacturer, tok) &&
+          !containsIgnoreCase(d.core, tok)) {
+        ok = false;
+        break;
+      }
+    }
+    if (!ok) continue;
+    ++out.matched;
+    if (!tokens.empty() && startsWithIgnoreCase(d.name, tokens[0])) {
+      if (prefixHits.size() < cap) prefixHits.push_back(&d);
+    } else if (prefixHits.size() + otherHits.size() < cap) {
+      otherHits.push_back(&d);
+    }
+  }
+
+  out.devices.reserve(std::min(cap, out.matched));
+  for (const auto* d : prefixHits) {
+    if (out.devices.size() >= cap) break;
+    out.devices.push_back(*d);
+  }
+  for (const auto* d : otherHits) {
+    if (out.devices.size() >= cap) break;
+    out.devices.push_back(*d);
+  }
+  return out;
 }
 
 }  // namespace edt::hal

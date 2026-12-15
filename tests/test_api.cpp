@@ -1240,4 +1240,30 @@ EDT_TEST(http_modem_lines_mock_success_partial_unknown_failure_and_hardware_comb
   CHECK_EQ(s.waitOperation(s.request("POST", hardwarePath + "/close")).at("state"), Json("succeeded"));
 }
 
+EDT_TEST(http_jlink_device_catalog_search_and_validation) {
+  Server s;
+  s.login();
+  checkError(s.request("POST", "/api/v1/jlink-devices/search", R"({"query":"STM32F103C8"})", false),
+             401, "unauthorized", {s.token});
+  checkError(s.request("POST", "/api/v1/jlink-devices/search", R"({"unknownKey":1})"),
+             400, "invalid_request");
+  checkError(s.request("POST", "/api/v1/jlink-devices/search", R"({"limit":0})"),
+             400, "invalid_request");
+
+  const Resp r = s.request("POST", "/api/v1/jlink-devices/search",
+                           R"({"manufacturer":"ST","query":"STM32F103C8","limit":20})");
+  CHECK_EQ(r.status, 200);
+  checkSecurityHeaders(r);
+  const Json j = parseJson(r.body);
+  CHECK(j.at("source") == Json("jlink_dll") || j.at("source") == Json("builtin"));
+  CHECK(j.at("total").get<int>() >= 20);
+  CHECK(j.at("matched").get<int>() >= 1);
+  CHECK(j.at("manufacturers").is_array() && !j.at("manufacturers").empty());
+  CHECK(j.at("cores").is_array() && !j.at("cores").empty());
+  const auto& devices = j.at("devices");
+  CHECK(devices.is_array() && !devices.empty());
+  CHECK_EQ(devices.at(0).at("name"), Json("STM32F103C8"));
+  CHECK_EQ(devices.at(0).at("manufacturer"), Json("ST"));
+}
+
 EDT_TEST_MAIN()

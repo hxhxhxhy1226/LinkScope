@@ -564,6 +564,52 @@ void ApiServer::Impl::addRoutes() {
             body["zlgDll"] = std::move(dllJson);
             writeResult(res, okResult(std::move(body)));
           }));
+  svr.Post("/api/v1/jlink-devices/search",
+           route(A::Session, B::Required, nullptr, [](Ctx& c, Response& res) {
+             std::string manufacturer, core, query;
+             size_t limit = 300;
+             for (const auto& [k, v] : c.body.items()) {
+               if (k == "manufacturer") {
+                 if (!v.is_string() || v.get<std::string>().size() > 128)
+                   return writeError(res, badRequest("manufacturer 须为不超过 128 字符的字符串"));
+                 manufacturer = v.get<std::string>();
+               } else if (k == "core") {
+                 if (!v.is_string() || v.get<std::string>().size() > 64)
+                   return writeError(res, badRequest("core 须为不超过 64 字符的字符串"));
+                 core = v.get<std::string>();
+               } else if (k == "query") {
+                 if (!v.is_string() || v.get<std::string>().size() > 128)
+                   return writeError(res, badRequest("query 须为不超过 128 字符的字符串"));
+                 query = v.get<std::string>();
+               } else if (k == "limit") {
+                 if (!v.is_number_integer()) return writeError(res, badRequest("limit 须为整数"));
+                 const int64_t n = v.get<int64_t>();
+                 if (n < 1 || n > 500) return writeError(res, badRequest("limit 须在 1–500 之间"));
+                 limit = static_cast<size_t>(n);
+               } else {
+                 return writeError(res, badRequest("未知字段：" + k));
+               }
+             }
+             const hal::JLinkDeviceCatalog cat = hal::queryJLinkDevices(manufacturer, core, query, limit);
+             Json devs = Json::array();
+             for (const hal::JLinkDeviceInfo& d : cat.devices) {
+               Json item = Json::object();
+               item["manufacturer"] = d.manufacturer;
+               item["name"] = d.name;
+               item["core"] = d.core;
+               item["flashKB"] = d.flashKB;
+               item["ramKB"] = d.ramKB;
+               devs.push_back(std::move(item));
+             }
+             Json body = Json::object();
+             body["source"] = cat.source;
+             body["total"] = cat.total;
+             body["matched"] = cat.matched;
+             body["manufacturers"] = cat.manufacturers;
+             body["cores"] = cat.cores;
+             body["devices"] = std::move(devs);
+             writeResult(res, okResult(std::move(body)));
+           }));
   svr.Post("/api/v1/can/calc-baud", withBody(&E::canCalculateBaud));
   svr.Post("/api/v1/channels", withBody(&E::createChannel));
   svr.Put("/api/v1/channels/:id", withIdBody(&E::updateChannel));

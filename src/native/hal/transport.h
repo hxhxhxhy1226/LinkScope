@@ -155,6 +155,31 @@ std::unique_ptr<Transport> makeTcpClientTransport(const project::TcpClientSettin
 // SEGGER RTT Terminal (up/down channel 0). USB owns a local Commander session.
 // Bridge uses the raw RTT socket of an existing debug session.
 std::unique_ptr<Transport> makeJLinkRttTransport(const project::JLinkRttSettings& settings);
+
+struct JLinkDeviceInfo {
+  std::string manufacturer;  // "ST", "GigaDevice", "NXP", ...
+  std::string name;          // "STM32F103C8"
+  std::string core;          // "Cortex-M3", "Cortex-M4", ...
+  uint32_t flashKB = 0;      // Flash size in KB
+  uint32_t ramKB = 0;        // RAM size in KB
+};
+
+struct JLinkDeviceCatalog {
+  std::string source;  // "jlink_dll" or "builtin"
+  size_t total = 0;
+  size_t matched = 0;
+  std::vector<std::string> manufacturers;
+  std::vector<std::string> cores;
+  std::vector<JLinkDeviceInfo> devices;
+};
+
+// Queries the official SEGGER J-Link device database via trusted JLink_x64.dll
+// (loaded once and cached in memory; never opens USB probes) with a curated built-in
+// fallback when SEGGER J-Link software is not installed. Never throws.
+JLinkDeviceCatalog queryJLinkDevices(std::string_view manufacturer,
+                                     std::string_view core,
+                                     std::string_view query,
+                                     size_t limit = 300);
 // peerIds: process-wide counter; each accepted connection takes ++*peerIds.
 std::unique_ptr<Transport> makeTcpServerTransport(const project::TcpServerSettings& settings,
                                                   std::atomic<uint64_t>* peerIds, size_t maxPeers);
