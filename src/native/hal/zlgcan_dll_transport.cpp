@@ -152,13 +152,20 @@ bool fileExistsW(const std::wstring& path) {
 }
 
 std::wstring exeDirectoryW() {
-  wchar_t buf[MAX_PATH] = {};
-  const DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
-  if (n == 0 || n >= MAX_PATH) return {};
-  std::wstring p(buf, n);
-  const size_t slash = p.find_last_of(L"\\/");
+  std::wstring buf(MAX_PATH, L'\0');
+  for (;;) {
+    const DWORD n = GetModuleFileNameW(nullptr, &buf[0], static_cast<DWORD>(buf.size()));
+    if (n == 0) return {};
+    if (n < buf.size() - 1) {
+      buf.resize(n);
+      break;
+    }
+    if (buf.size() >= 32768) return {};
+    buf.resize(buf.size() * 2, L'\0');
+  }
+  const size_t slash = buf.find_last_of(L"\\/");
   if (slash == std::wstring::npos) return {};
-  return p.substr(0, slash);
+  return buf.substr(0, slash);
 }
 
 std::string trimCString(const UCHAR* bytes, size_t maxLen) {
@@ -388,8 +395,15 @@ std::optional<Error> ZlgCanDllTransport::open(const std::atomic<bool>& cancel, E
   const std::wstring wpath = edt::str::widen(dll.path);
   api->mod = LoadLibraryExW(wpath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
   if (!api->mod) {
+    const DWORD err = GetLastError();
+    std::string hint;
+    if (err == ERROR_MOD_NOT_FOUND) {
+      hint = "（zlgcan.dll 依赖 Microsoft Visual C++ 2015-2022 x64 运行库，请先安装 VC++ x64 运行库，或改用免 DLL 的「原生 USB-CDC 协议」模式）";
+    } else if (err == ERROR_BAD_EXE_FORMAT) {
+      hint = "（DLL 架构不匹配，请确认使用 64 位 x64 版本 zlgcan.dll）";
+    }
     return Error{"zlg_dll_load_failed",
-                 "加载 zlgcan.dll 失败：" + edt::str::systemMessage(GetLastError())};
+                 "加载 zlgcan.dll 失败：" + edt::str::systemMessage(err) + hint};
   }
   const bool okSyms = loadSym(api->mod, "ZCAN_OpenDevice", api->openDevice) &&
                       loadSym(api->mod, "ZCAN_CloseDevice", api->closeDevice) &&
