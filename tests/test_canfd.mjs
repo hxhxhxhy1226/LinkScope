@@ -274,10 +274,10 @@ await test('channel-dialog scans ZQWL CAN devices, validates constraints and sub
   assert.equal(get('ch-can-sub-tabs').hidden, false);
   assert.equal(get('ch-can-sub-tabs').children.length, 2);
 
-  // Native driver restricts nonIso & listenOnly
+  // Native 533B mode supports nonIso while still restricting listenOnly
   const stdSel = get('ch-can-sub-std');
   const workSel = get('ch-can-sub-work');
-  assert.equal(stdSel.children.find((o) => o.value === 'nonIso').disabled, true);
+  assert.equal(stdSel.children.find((o) => o.value === 'nonIso').disabled, false);
   assert.equal(workSel.children.find((o) => o.value === 'listenOnly').disabled, true);
 
   // Switch to CAN1 tab and change arbBaud to 1000000
@@ -316,7 +316,7 @@ await test('can.js handles SSE frames, 6 filters, direction-isolated merge, TX i
     projectRevision: '2',
     capabilities: { can: true, rawSend: { canFd: false } },
     limits: { maxSendBytes: 1048576 },
-    server: { name: 'EmbeddedDebugTerminal', version: '0.9.0' },
+    server: { name: 'EmbeddedDebugTerminal', version: '0.9.2' },
     session: { expiresAtUs: '9999999999999' },
     serverTimeUs: '1000000',
     project: {

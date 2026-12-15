@@ -348,4 +348,198 @@ EDT_TEST(bus_load_estimator_window_and_rates) {
   CHECK(empty.busLoadPct == 0.0);
 }
 
+EDT_TEST(dev_config_533b_protocol_crc_serialize_and_padding) {
+  // Standard Modbus CRC16 check vector ("123456789" -> 0x4B37).
+  const uint8_t crcVec[] = {'1', '2', '3', '4', '5', '6', '7', '8', '9'};
+  CHECK_EQ(modbusCrc16(crcVec, sizeof(crcVec)), uint16_t{0x4B37});
+
+  CHECK_EQ(devConfigPageCount(1), uint16_t{1});
+  CHECK_EQ(devConfigPageCount(2), uint16_t{1});
+  CHECK_EQ(devConfigPageCount(4), uint16_t{2});
+
+  // 11-byte read requests matching UCANFD to CANFDNET Tool V1.0.2
+  const auto req0 = encodeDevConfigReadReq(0);
+  CHECK_EQ(bytes::toHex(req0.data(), req0.size()), "49 3B 00 00 00 01 00 00 00 45 2E");
+  const auto req1 = encodeDevConfigReadReq(1);
+  CHECK_EQ(bytes::toHex(req1.data(), req1.size()), "49 3B 00 00 01 01 00 00 00 45 2E");
+
+  // Full 552-byte DEV struct serialization & deserialization round-trip
+  DevConfig dev{};
+  std::memcpy(dev.softVer.data(), "V2.1", 4);
+  std::memcpy(dev.model.data(), "UCANFD-100\0\0", 12);
+  dev.serialDate = {0x05, 0x29, 0x56, 0x2E};
+  dev.serialCpuId = {0xA5D9B9C1u, 0x11223344u, 0xAABBCCDDu};
+  std::memcpy(dev.bootVer.data(), "V1.0", 4);
+  dev.protocolVer = 1;
+
+  dev.channels[0].canTypeFilter = kDevCanTypeFdBit | kDevCanNonIsoBit | kDevCanFilterEnBit;
+  dev.channels[0].enableFlag = 1;
+  dev.channels[0].baud.selfFlag = 1;
+  dev.channels[0].baud.arbitData = 0x22;
+  dev.channels[0].baud.arbSjw = 0;
+  dev.channels[0].baud.arbTseg1 = 13;
+  dev.channels[0].baud.arbTseg2 = 4;
+  dev.channels[0].baud.arbBrp = 3;
+  dev.channels[0].baud.dataSjw = 0;
+  dev.channels[0].baud.dataTseg1 = 7;
+  dev.channels[0].baud.dataTseg2 = 2;
+  dev.channels[0].baud.dataBrp = 1;
+  dev.channels[0].filters[0].enFrameTypeMaskId = kDevFilterEnableBit | kDevFilterExtendedBit | 0x1FF0FFFFu;
+  dev.channels[0].filters[0].id = 0x00030400u;
+
+  dev.channels[3].canTypeFilter = 0x00;  // Classic CAN, ISO, filter off
+  dev.channels[3].enableFlag = 1;
+  dev.channels[3].filters[13].enFrameTypeMaskId = kDevFilterEnableBit | 0x7FFu;
+  dev.channels[3].filters[13].id = 0x00000123u;
+
+  const auto raw = serializeDevConfig(dev);
+  CHECK_EQ(raw.size(), size_t{552});
+  // Verify exact little-endian offsets for CPU ID, channel0/channel3, BRP, filters
+  CHECK_EQ(raw[20], 0xC1);
+  CHECK_EQ(raw[23], 0xA5);
+  CHECK_EQ(raw[40], uint8_t(kDevCanTypeFdBit | kDevCanNonIsoBit | kDevCanFilterEnBit));  // 0x98
+  CHECK_EQ(raw[41], 1);
+  CHECK_EQ(raw[40 + 12], 3);  // arbBrp low byte
+  CHECK_EQ(raw[40 + 13], 0);  // arbBrp high byte
+  CHECK_EQ(raw[40 + 16 + 3], 0xDF);  // filter0 mask high byte with bit31|bit30 = 0xDF
+  CHECK_EQ(raw[40 + 3 * 128 + 1], 1);
+
+  DevConfig rt{};
+  CHECK(deserializeDevConfig(raw.data(), raw.size(), rt));
+  CHECK_EQ(devConfigModelString(rt), "UCANFD-100");
+  CHECK_EQ(devConfigSoftVerString(rt), "V2.1");
+  CHECK_EQ(devConfigBootVerString(rt), "V1.0");
+  CHECK_EQ(rt.protocolVer, 1);
+  CHECK_EQ(rt.serialCpuId[2], 0xAABBCCDDu);
+  CHECK_EQ(rt.channels[0].canTypeFilter, uint8_t(0x98));
+  CHECK_EQ(rt.channels[0].baud.arbTseg1, 13);
+  CHECK_EQ(rt.channels[0].baud.arbBrp, uint16_t{3});
+  CHECK_EQ(rt.channels[0].filters[0].id, 0x00030400u);
+
+  // Encode 533-byte write packets (page 0 & page 1) and parse them via StreamParser 1 byte at a time
+  const auto wr0 = encodeDevConfigWritePage(0, raw);
+  const auto wr1 = encodeDevConfigWritePage(1, raw);
+  CHECK_EQ(wr0.size(), size_t{533});
+  CHECK_EQ(wr0[0], 0x49);
+  CHECK_EQ(wr0[1], 0x3B);
+  CHECK_EQ(wr0[2], 0x01);
+  CHECK_EQ(wr0[5], 0x20);
+  CHECK_EQ(wr0[6], 0x00);
+  CHECK_EQ(wr0[531], 0x45);
+  CHECK_EQ(wr0[532], 0x2E);
+  // Bytes 512..551 live in page 1 payload[0..39] (ch3 filter[13].id starts at byte 548 -> offset 36)
+  CHECK_EQ(wr1[7 + (40 + 3 * 128 + 16 + 13 * 8 + 4 - 512)], 0x23);
+  CHECK_EQ(wr1[7 + (40 + 3 * 128 + 16 + 13 * 8 + 5 - 512)], 0x01);
+
+  std::vector<uint8_t> mixed;
+  mixed.insert(mixed.end(), req0.begin(), req0.end());
+  mixed.insert(mixed.end(), wr0.begin(), wr0.end());
+  const std::array<uint8_t, 11> ack = {0x49, 0x3B, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x45, 0x2E};
+  mixed.insert(mixed.end(), ack.begin(), ack.end());
+  const auto hb = hexVec("5A FF 00 00 00 00 00 00 00 00 20 04 00 00 00 00 A5");
+  mixed.insert(mixed.end(), hb.begin(), hb.end());
+
+  StreamParser parser;
+  std::vector<ParsedPacket> pkts;
+  for (uint8_t b : mixed) parser.feed(&b, 1, pkts);
+  CHECK_EQ(pkts.size(), size_t{4});
+  CHECK_EQ(pkts[0].kind, ParsedPacket::Kind::DevConfigAck);
+  CHECK_EQ(pkts[0].devAck.op, 0x00);
+  CHECK_EQ(pkts[1].kind, ParsedPacket::Kind::DevConfigPage);
+  CHECK(pkts[1].devPage.crcValid);
+  CHECK_EQ(pkts[1].devPage.page, uint16_t{0});
+  CHECK_EQ(pkts[2].kind, ParsedPacket::Kind::DevConfigAck);
+  CHECK_EQ(pkts[2].devAck.op, 0x01);
+  CHECK_EQ(pkts[3].kind, ParsedPacket::Kind::Heartbeat);
+  CHECK_EQ(pkts[3].heartbeat.bufStatus, uint8_t{0x04});
+  CHECK_EQ(parser.droppedBytes(), size_t{0});
+
+  // 1-channel USB-CDC 64-byte multiple TX padding
+  std::vector<uint8_t> pad1(64, 0x5A);
+  padUsbCdcTxIfNeeded(pad1, 1);
+  CHECK_EQ(pad1.size(), size_t{68});
+  CHECK_EQ(pad1[64], 0xFF);
+  CHECK_EQ(pad1[67], 0xFF);
+
+  std::vector<uint8_t> pad2(64, 0x5A);
+  padUsbCdcTxIfNeeded(pad2, 2);
+  CHECK_EQ(pad2.size(), size_t{64});
+
+  std::vector<uint8_t> pad72(72, 0x5A);
+  padUsbCdcTxIfNeeded(pad72, 1);
+  CHECK_EQ(pad72.size(), size_t{72});
+
+  // V1.1 18-byte (1-2ch) & 33-byte (4ch) XOR-checksummed heartbeats
+  auto makeXor = [](const std::vector<uint8_t>& v, size_t n) {
+    uint8_t x = 0;
+    for (size_t i = 0; i < n; ++i) x ^= v[i];
+    return x;
+  };
+  {
+    // 18B V1.1 heartbeat with status_bus = 0x00 (no open flags)
+    std::vector<uint8_t> hb18 = {0x5A, 0xFF, 0x01, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00,
+                                 0x00, 0x00, 0x02, 0x03, 0x04, 0x00, 0x00, 0x00, 0xA5};
+    hb18[16] = makeXor(hb18, 16);
+    Heartbeat decoded{};
+    CHECK(decodeHeartbeat(hb18.data(), hb18.size(), decoded));
+    CHECK(decoded.isProtocolV11);
+    CHECK(!decoded.hasOpenFlags);
+    CHECK_EQ(decoded.bufStatus, uint8_t{0x02});
+    CHECK_EQ(decoded.channels[0].txErrorCount, uint8_t{3});
+    CHECK_EQ(decoded.channels[0].rxErrorCount, uint8_t{4});
+
+    // Corrupted XOR fails
+    std::vector<uint8_t> bad18 = hb18;
+    bad18[16] ^= 0xFF;
+    CHECK(!decodeHeartbeat(bad18.data(), bad18.size(), decoded));
+
+    // StreamParser with protocolVer = 1 parses 18B and 33B V1.1 heartbeats
+    std::vector<uint8_t> hb33(33, 0);
+    hb33[0] = 0x5A;
+    hb33[1] = 0xFE;
+    hb33[18] = 0x20;  // ch0 open flag set
+    hb33[20] = 0x01;
+    hb33[31] = makeXor(hb33, 31);
+    hb33[32] = 0xA5;
+
+    CHECK(decodeHeartbeat(hb33.data(), hb33.size(), decoded));
+    CHECK(decoded.isProtocolV11);
+    CHECK(decoded.hasOpenFlags);
+    CHECK(decoded.channels[0].open);
+
+    StreamParser v11Parser;
+    v11Parser.setProtocolVersion(1);
+    std::vector<ParsedPacket> v11Out;
+    std::vector<uint8_t> v11Stream;
+    v11Stream.insert(v11Stream.end(), hb18.begin(), hb18.end());
+    v11Stream.insert(v11Stream.end(), hb33.begin(), hb33.end());
+    for (uint8_t b : v11Stream) v11Parser.feed(&b, 1, v11Out);
+    CHECK_EQ(v11Out.size(), size_t{2});
+    CHECK_EQ(v11Out[0].kind, ParsedPacket::Kind::Heartbeat);
+    CHECK(v11Out[0].heartbeat.isProtocolV11);
+    CHECK(!v11Out[0].heartbeat.hasOpenFlags);
+    CHECK_EQ(v11Out[1].kind, ParsedPacket::Kind::Heartbeat);
+    CHECK(v11Out[1].heartbeat.isProtocolV11);
+    CHECK(v11Out[1].heartbeat.hasOpenFlags);
+    CHECK_EQ(v11Parser.droppedBytes(), size_t{0});
+
+    // Real UCANFD-100K write ACK (with [5..6] == 20 00) + V1.1 18B heartbeat
+    const auto realAckAndHb = hexVec(
+        "49 3B 01 00 00 20 00 56 32 45 2E "
+        "5A FF 00 00 00 00 00 00 00 00 20 00 00 00 00 00 85 A5");
+    StreamParser hwParser;
+    hwParser.setProtocolVersion(1);
+    std::vector<ParsedPacket> hwOut;
+    for (uint8_t b : realAckAndHb) hwParser.feed(&b, 1, hwOut);
+    CHECK_EQ(hwOut.size(), size_t{2});
+    CHECK_EQ(hwOut[0].kind, ParsedPacket::Kind::DevConfigAck);
+    CHECK_EQ(hwOut[0].devAck.op, uint8_t{0x01});
+    CHECK_EQ(hwOut[1].kind, ParsedPacket::Kind::Heartbeat);
+    CHECK(hwOut[1].heartbeat.isProtocolV11);
+    CHECK(hwOut[1].heartbeat.hasOpenFlags);
+    CHECK(hwOut[1].heartbeat.channels[0].open);
+    CHECK_EQ(hwParser.droppedBytes(), size_t{0});
+  }
+}
+
 EDT_TEST_MAIN()

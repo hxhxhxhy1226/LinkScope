@@ -557,8 +557,6 @@ CanSubChannelConfig parseCanSubChannel(const Json& j, const std::string& path, s
   if (c.workMode != "normal" && c.workMode != "listenOnly")
     fail(o.at("workMode"), "应为 normal 或 listenOnly");
   if (driverMode == "native") {
-    if (c.canfdStandard == "nonIso")
-      fail(o.at("canfdStandard"), "原生串口协议模式仅支持 ISO CANFD，若需 Non-ISO 请切换为 zlgcan DLL 模式");
     if (c.workMode == "listenOnly")
       fail(o.at("workMode"), "原生串口协议模式不支持只听模式，若需只听模式请切换为 zlgcan DLL 模式");
   }

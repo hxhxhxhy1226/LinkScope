@@ -1557,8 +1557,7 @@ EDT_TEST(canfd_channel_validation_and_roundtrip) {
     return e ? e->path : std::string("<valid>");
   };
   CHECK_EQ(errPath(without(canBody, "/settings/portName")), "settings.portName");
-  CHECK_EQ(errPath(with(canBody, "/settings/channels/0/canfdStandard", "nonIso")),
-           "settings.channels[0].canfdStandard");
+  CHECK_EQ(errPath(with(canBody, "/settings/channels/0/canfdStandard", "nonIso")), "<valid>");
   CHECK_EQ(errPath(with(canBody, "/settings/channels/0/workMode", "listenOnly")),
            "settings.channels[0].workMode");
   // zlgcan mode allows nonIso and listenOnly without a COM port

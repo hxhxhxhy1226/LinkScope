@@ -22,11 +22,11 @@ namespace edt::hal {
 namespace {
 
 constexpr DWORD kReadBufferBytes = 4096;
-constexpr DWORD kDriverQueueBytes = 64 * 1024;
+constexpr DWORD kDriverQueueBytes = 1024 * 1024;
 constexpr DWORD kCancelWaitMs = 1000;
 constexpr int kOpenPollMs = 20;
 constexpr int64_t kStatusTickUs = 1'000'000;
-constexpr int kHandshakeTimeoutMs = 400;
+constexpr int kConfigIoTimeoutMs = 1000;
 
 int64_t nowUs() { return edt::clock::monotonicUs(); }
 int64_t wallUs() { return edt::clock::wallUs(); }
@@ -265,13 +265,13 @@ std::optional<Error> Win32CdcByteStream::configureHandle(HANDLE h) {
   dcb.fParity = FALSE;
   dcb.fOutxCtsFlow = FALSE;
   dcb.fOutxDsrFlow = FALSE;
-  dcb.fDtrControl = DTR_CONTROL_ENABLE;
+  dcb.fDtrControl = DTR_CONTROL_DISABLE;
   dcb.fDsrSensitivity = FALSE;
   dcb.fOutX = FALSE;
   dcb.fInX = FALSE;
   dcb.fErrorChar = FALSE;
   dcb.fNull = FALSE;
-  dcb.fRtsControl = RTS_CONTROL_ENABLE;
+  dcb.fRtsControl = RTS_CONTROL_DISABLE;
   dcb.fAbortOnError = FALSE;
   // ZQWL CDC hardware auto-matches baudrate (V1.05 p.4, 9600..48000000); try 6000000 then 115200.
   dcb.BaudRate = 6000000;
@@ -288,6 +288,8 @@ std::optional<Error> Win32CdcByteStream::configureHandle(HANDLE h) {
   PurgeComm(h, PURGE_RXABORT | PURGE_RXCLEAR | PURGE_TXABORT | PURGE_TXCLEAR);
   DWORD flags = 0;
   ClearCommError(h, &flags, nullptr);
+  Sleep(20);
+  PurgeComm(h, PURGE_RXABORT | PURGE_RXCLEAR | PURGE_TXABORT | PURGE_TXCLEAR);
   return std::nullopt;
 }
 
@@ -586,14 +588,14 @@ class NativeZqwlCanTransport final : public CanTransport {
     return life_.stop.load() || (cancel && cancel->load());
   }
   std::optional<Error> writeBytes(const uint8_t* data, size_t len);
-  std::optional<Error> sendConfigDuringOpen(const uint8_t* data, size_t len, uint8_t expectedCmd,
-                                            int timeoutMs, const std::atomic<bool>& cancel,
-                                            zqwl::ConfigPacket* replyOut);
+  std::optional<Error> readDevPageDuringOpen(uint16_t page, int timeoutMs,
+                                             const std::atomic<bool>& cancel,
+                                             std::array<uint8_t, zqwl::kDevPagePayloadBytes>& out);
+  std::optional<Error> writeDevPageDuringOpen(
+      uint16_t page, const std::array<uint8_t, zqwl::kDevStructBytes>& serialized, int timeoutMs,
+      const std::atomic<bool>& cancel);
+  std::optional<Error> commitDevConfigLive(const zqwl::DevConfig& nextDev);
   void drainOpenReplies(int windowMs, const std::atomic<bool>& cancel);
-  std::optional<Error> writeSubChannelParams(uint8_t ch, const project::CanSubChannelConfig& cfg);
-  std::optional<Error> writeSubChannelFilters(uint8_t ch, bool filterEnabled,
-                                              const std::vector<project::CanFilterRule>& rules);
-  std::optional<Error> writeSystemControl(bool saveToFlash, bool reset);
   void readLoop();
   void handleParsedPackets(const std::vector<zqwl::ParsedPacket>& pkts, int64_t monoNow);
   void forwardRepeater(const zqwl::CanFrame& rxFrame, int64_t monoNow);
@@ -606,11 +608,19 @@ class NativeZqwlCanTransport final : public CanTransport {
   std::thread reader_;
 
   std::mutex txMu_;
+  std::mutex cfgOpMu_;
+  std::mutex cfgAckMu_;
+  std::condition_variable cfgAckCv_;
+  bool waitingCfgAck_ = false;
+  bool cfgAckReceived_ = false;
+
   mutable std::mutex stateMu_;
   CanDeviceHardwareInfo hwInfo_;
   CanDeviceStatus status_;
+  zqwl::DevConfig devConfig_{};
   std::array<project::CanSubChannelConfig, 4> subConfigs_{};
   std::array<bool, 4> channelEnabled_{};
+  bool sawHwOpenFlags_ = false;
   CanRepeaterMode repeaterMode_ = CanRepeaterMode::Disabled;
   zqwl::StreamParser parser_;
   zqwl::BusLoadEstimator busLoad_;
@@ -620,6 +630,87 @@ class NativeZqwlCanTransport final : public CanTransport {
   bool shutdownResult_ = true;
 };
 
+namespace {
+
+std::optional<Error> applyFiltersToDevConfig(zqwl::DevConfig& dev, uint8_t ch, bool filterEnabled,
+                                             const std::vector<project::CanFilterRule>& rules) {
+  if (ch >= 4) return makeError("invalid_field", "CAN 子通道号超出范围");
+  if (rules.size() > zqwl::kMaxFiltersPerChannel) {
+    return makeError("invalid_field", "每个通道最多支持 14 组硬件滤波器");
+  }
+  auto& c = dev.channels[ch];
+  if (filterEnabled) {
+    c.canTypeFilter |= zqwl::kDevCanFilterEnBit;
+  } else {
+    c.canTypeFilter &= static_cast<uint8_t>(~zqwl::kDevCanFilterEnBit);
+  }
+  c.filters.fill(zqwl::DevCanFilterSlot{});
+  size_t nextGroup = 0;
+  for (const auto& rule : rules) {
+    if (!rule.enabled) continue;
+    if (nextGroup >= zqwl::kMaxFiltersPerChannel) break;
+    const uint32_t maxMask = rule.extended ? 0x1FFFFFFFu : 0x7FFu;
+    auto& slot = c.filters[nextGroup++];
+    slot.enFrameTypeMaskId = zqwl::kDevFilterEnableBit |
+                             (rule.extended ? zqwl::kDevFilterExtendedBit : 0u) |
+                             (rule.mask & maxMask);
+    slot.id = rule.acceptId & maxMask;
+  }
+  return std::nullopt;
+}
+
+std::optional<Error> applySubChannelToDevConfig(zqwl::DevConfig& dev, uint8_t ch,
+                                                const project::CanSubChannelConfig& cfg) {
+  if (ch >= 4) return makeError("invalid_field", "CAN 子通道号超出范围");
+  if (cfg.customBaud && ch == 3) {
+    return makeError("invalid_field", "CAN3 仅支持常用波特率码，不支持自定义波特率");
+  }
+  const auto arbCodeOpt = zqwl::arbBaudToCode(cfg.arbBaud);
+  const auto dataCodeOpt = zqwl::dataBaudToCode(cfg.dataBaud);
+  if (!cfg.customBaud) {
+    if (!arbCodeOpt) return makeError("invalid_field", "仲裁域波特率不在常用波特率列表中");
+    if (!dataCodeOpt) return makeError("invalid_field", "数据域波特率不在常用波特率列表中");
+  }
+  const zqwl::BitTiming arbT{cfg.arbTiming.brp, cfg.arbTiming.tseg1, cfg.arbTiming.tseg2,
+                             cfg.arbTiming.sjw};
+  const zqwl::BitTiming dataT{cfg.dataTiming.brp, cfg.dataTiming.tseg1, cfg.dataTiming.tseg2,
+                              cfg.dataTiming.sjw};
+  if (cfg.customBaud && (!zqwl::isValidBitTiming(arbT) || !zqwl::isValidBitTiming(dataT))) {
+    return makeError("invalid_field", "自定义波特率位时序参数超出范围");
+  }
+
+  auto& c = dev.channels[ch];
+  c.canTypeFilter &= static_cast<uint8_t>(
+      ~(zqwl::kDevCanTypeFdBit | zqwl::kDevCanNonIsoBit | zqwl::kDevCanFilterEnBit));
+  if (cfg.protocol == "canfd") c.canTypeFilter |= zqwl::kDevCanTypeFdBit;
+  if (cfg.canfdStandard == "nonIso") c.canTypeFilter |= zqwl::kDevCanNonIsoBit;
+  if (cfg.filterEnabled) c.canTypeFilter |= zqwl::kDevCanFilterEnBit;
+  c.enableFlag = cfg.enabled ? 1 : 0;
+
+  if (cfg.customBaud) {
+    c.baud.selfFlag |= 0x01u;
+  } else {
+    c.baud.selfFlag &= static_cast<uint8_t>(~0x01u);
+  }
+  const uint8_t arbCode = arbCodeOpt.value_or(2);
+  const uint8_t dataCode = dataCodeOpt.value_or(2);
+  c.baud.arbitData = static_cast<uint8_t>((arbCode << 4) | (dataCode & 0x0Fu));
+  if (cfg.customBaud) {
+    c.baud.arbSjw = static_cast<uint8_t>(arbT.sjw > 0 ? arbT.sjw - 1 : 0);
+    c.baud.arbTseg1 = static_cast<uint8_t>(arbT.tseg1 > 0 ? arbT.tseg1 - 1 : 0);
+    c.baud.arbTseg2 = static_cast<uint8_t>(arbT.tseg2 > 0 ? arbT.tseg2 - 1 : 0);
+    c.baud.arbBrp = arbT.brp;
+    c.baud.dataSjw = static_cast<uint8_t>(dataT.sjw > 0 ? dataT.sjw - 1 : 0);
+    c.baud.dataTseg1 = static_cast<uint8_t>(dataT.tseg1 > 0 ? dataT.tseg1 - 1 : 0);
+    c.baud.dataTseg2 = static_cast<uint8_t>(dataT.tseg2 > 0 ? dataT.tseg2 - 1 : 0);
+    c.baud.dataBrp = dataT.brp;
+  }
+
+  return applyFiltersToDevConfig(dev, ch, cfg.filterEnabled, cfg.filters);
+}
+
+}  // namespace
+
 std::optional<Error> NativeZqwlCanTransport::writeBytes(const uint8_t* data, size_t len) {
   std::lock_guard<std::mutex> lock(txMu_);
   const WriteResult wr = stream_->write(data, len);
@@ -628,10 +719,43 @@ std::optional<Error> NativeZqwlCanTransport::writeBytes(const uint8_t* data, siz
   return std::nullopt;
 }
 
-std::optional<Error> NativeZqwlCanTransport::sendConfigDuringOpen(
-    const uint8_t* data, size_t len, uint8_t expectedCmd, int timeoutMs,
-    const std::atomic<bool>& cancel, zqwl::ConfigPacket* replyOut) {
-  if (auto e = writeBytes(data, len)) return e;
+std::optional<Error> NativeZqwlCanTransport::readDevPageDuringOpen(
+    uint16_t page, int timeoutMs, const std::atomic<bool>& cancel,
+    std::array<uint8_t, zqwl::kDevPagePayloadBytes>& out) {
+  const auto req = zqwl::encodeDevConfigReadReq(page);
+  std::vector<uint8_t> buf(1024);
+  std::vector<zqwl::ParsedPacket> pkts;
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    if (isStopping(&cancel)) return makeError("cancelled", "已取消");
+    if (auto e = writeBytes(req.data(), req.size())) return e;
+    const int64_t deadline = nowUs() + static_cast<int64_t>(timeoutMs) * 1000;
+    while (nowUs() < deadline) {
+      if (isStopping(&cancel)) return makeError("cancelled", "已取消");
+      std::optional<Error> rerr;
+      const int n = stream_->read(buf.data(), buf.size(), 30, rerr);
+      if (n < 0) return rerr ? rerr : makeError("io_error", "读取 CAN 设备响应失败");
+      if (n > 0) {
+        pkts.clear();
+        parser_.feed(buf.data(), static_cast<size_t>(n), pkts);
+        for (const auto& p : pkts) {
+          if (p.kind == zqwl::ParsedPacket::Kind::DevConfigPage) {
+            out = p.devPage.payload;
+            return std::nullopt;
+          }
+        }
+      }
+    }
+  }
+  return makeError(
+      "handshake_failed",
+      "未能从 CAN 设备读取配置（533 字节设备参数握手超时，请确认设备型号为 ZQWL USB-CANFD 且未被其他上位机占用）");
+}
+
+std::optional<Error> NativeZqwlCanTransport::writeDevPageDuringOpen(
+    uint16_t page, const std::array<uint8_t, zqwl::kDevStructBytes>& serialized, int timeoutMs,
+    const std::atomic<bool>& cancel) {
+  const auto pkt = zqwl::encodeDevConfigWritePage(page, serialized);
+  if (auto e = writeBytes(pkt.data(), pkt.size())) return e;
   const int64_t deadline = nowUs() + static_cast<int64_t>(timeoutMs) * 1000;
   std::vector<uint8_t> buf(512);
   std::vector<zqwl::ParsedPacket> pkts;
@@ -639,19 +763,48 @@ std::optional<Error> NativeZqwlCanTransport::sendConfigDuringOpen(
     if (isStopping(&cancel)) return makeError("cancelled", "已取消");
     std::optional<Error> rerr;
     const int n = stream_->read(buf.data(), buf.size(), 30, rerr);
-    if (n < 0) return rerr ? rerr : makeError("io_error", "读取 CAN 设备响应失败");
+    if (n < 0) return rerr ? rerr : makeError("io_error", "读取 CAN 设备配置应答失败");
     if (n > 0) {
       pkts.clear();
       parser_.feed(buf.data(), static_cast<size_t>(n), pkts);
       for (const auto& p : pkts) {
-        if (p.kind == zqwl::ParsedPacket::Kind::Config && p.config.cmd == expectedCmd) {
-          if (replyOut) *replyOut = p.config;
-          return std::nullopt;
-        }
+        if (p.kind == zqwl::ParsedPacket::Kind::DevConfigAck) return std::nullopt;
       }
     }
   }
-  return makeError("connect_timeout", "等待 CAN 设备配置响应超时");
+  return makeError("config_timeout", "写入 CAN 设备配置失败：未收到设备应答（请检查设备连接）");
+}
+
+std::optional<Error> NativeZqwlCanTransport::commitDevConfigLive(const zqwl::DevConfig& nextDev) {
+  std::lock_guard<std::mutex> opLock(cfgOpMu_);
+  const std::array<uint8_t, zqwl::kDevStructBytes> serialized = zqwl::serializeDevConfig(nextDev);
+  const uint16_t pages = zqwl::devConfigPageCount(settings_.channelCount);
+  for (uint16_t page = 0; page < pages; ++page) {
+    {
+      std::lock_guard<std::mutex> ackLock(cfgAckMu_);
+      waitingCfgAck_ = true;
+      cfgAckReceived_ = false;
+    }
+    const auto pkt = zqwl::encodeDevConfigWritePage(page, serialized);
+    if (auto e = writeBytes(pkt.data(), pkt.size())) {
+      std::lock_guard<std::mutex> ackLock(cfgAckMu_);
+      waitingCfgAck_ = false;
+      return e;
+    }
+    std::unique_lock<std::mutex> ackLock(cfgAckMu_);
+    const bool ok = cfgAckCv_.wait_for(ackLock, std::chrono::milliseconds(kConfigIoTimeoutMs), [&] {
+      return life_.stop.load() || cfgAckReceived_;
+    });
+    const bool gotAck = cfgAckReceived_;
+    waitingCfgAck_ = false;
+    ackLock.unlock();
+
+    if (life_.stop.load()) return makeError("stopping", "通道正在关闭");
+    if (!ok || !gotAck) {
+      return makeError("config_timeout", "更新 CAN 设备配置失败：未收到设备应答");
+    }
+  }
+  return std::nullopt;
 }
 
 void NativeZqwlCanTransport::drainOpenReplies(int windowMs, const std::atomic<bool>& cancel) {
@@ -667,75 +820,6 @@ void NativeZqwlCanTransport::drainOpenReplies(int windowMs, const std::atomic<bo
   }
 }
 
-std::optional<Error> NativeZqwlCanTransport::writeSubChannelParams(
-    uint8_t ch, const project::CanSubChannelConfig& cfg) {
-  zqwl::ChannelParamCmd cmd;
-  cmd.channel = ch;
-  cmd.customBaud = cfg.customBaud;
-  cmd.arbBaud = cfg.arbBaud;
-  cmd.dataBaud = cfg.dataBaud;
-  cmd.arbTiming = zqwl::BitTiming{cfg.arbTiming.brp, cfg.arbTiming.tseg1, cfg.arbTiming.tseg2,
-                                  cfg.arbTiming.sjw};
-  cmd.dataTiming = zqwl::BitTiming{cfg.dataTiming.brp, cfg.dataTiming.tseg1, cfg.dataTiming.tseg2,
-                                   cfg.dataTiming.sjw};
-  cmd.filterMasterEnable = cfg.filterEnabled;
-  std::array<uint8_t, zqwl::kConfigFrameBytes> pkt{};
-  std::string err;
-  if (!zqwl::encodeWriteChannelParam(cmd, pkt, &err))
-    return makeError("invalid_field", err);
-  return writeBytes(pkt.data(), pkt.size());
-}
-
-std::optional<Error> NativeZqwlCanTransport::writeSubChannelFilters(
-    uint8_t ch, bool filterEnabled, const std::vector<project::CanFilterRule>& rules) {
-  if (rules.size() > zqwl::kMaxFiltersPerChannel) {
-    return makeError("invalid_field", "每个通道最多支持 14 组硬件滤波器");
-  }
-  uint8_t nextGroup = 0;
-  for (const auto& rule : rules) {
-    if (!rule.enabled) continue;
-    zqwl::FilterCmd fc;
-    fc.channel = ch;
-    fc.group = nextGroup++;
-    fc.enabled = true;
-    fc.extended = rule.extended;
-    fc.acceptId = rule.acceptId;
-    fc.mask = rule.mask;
-    std::array<uint8_t, zqwl::kConfigFrameBytes> pkt{};
-    std::string err;
-    if (!zqwl::encodeWriteFilter(fc, pkt, &err)) return makeError("invalid_field", err);
-    if (auto e = writeBytes(pkt.data(), pkt.size())) return e;
-  }
-  // V1.05 p.7: firmware stops scanning groups at the first disabled slot.
-  if (nextGroup < zqwl::kMaxFiltersPerChannel) {
-    zqwl::FilterCmd stopRule;
-    stopRule.channel = ch;
-    stopRule.group = nextGroup;
-    stopRule.enabled = false;
-    stopRule.extended = false;
-    stopRule.acceptId = 0;
-    stopRule.mask = 0;
-    std::array<uint8_t, zqwl::kConfigFrameBytes> pkt{};
-    if (zqwl::encodeWriteFilter(stopRule, pkt, nullptr)) {
-      if (auto e = writeBytes(pkt.data(), pkt.size())) return e;
-    }
-  }
-  (void)filterEnabled;
-  return std::nullopt;
-}
-
-std::optional<Error> NativeZqwlCanTransport::writeSystemControl(bool saveToFlash, bool reset) {
-  zqwl::SystemControlCmd sc;
-  sc.saveToFlash = saveToFlash;
-  sc.reset = reset;
-  {
-    std::lock_guard<std::mutex> lock(stateMu_);
-    sc.channelEnable = channelEnabled_;
-  }
-  const auto pkt = zqwl::encodeSystemControl(sc);
-  return writeBytes(pkt.data(), pkt.size());
-}
-
 std::optional<Error> NativeZqwlCanTransport::open(const std::atomic<bool>& cancel,
                                                   Endpoint& endpoint) {
   endpoint = Endpoint{};
@@ -743,67 +827,75 @@ std::optional<Error> NativeZqwlCanTransport::open(const std::atomic<bool>& cance
   if (opened_ || shutDown_) return makeError("io_error", "CAN 通道已打开或已关闭");
   if (auto e = stream_->open(cancel)) return e;
 
-  // 1. Read device info (0x40) & serial number (0x41)
-  const auto infoCmd = zqwl::encodeReadDeviceInfo();
-  zqwl::ConfigPacket infoReply{};
-  auto infoErr = sendConfigDuringOpen(infoCmd.data(), infoCmd.size(), 0x40, kHandshakeTimeoutMs,
-                                      cancel, &infoReply);
-  if (infoErr) {
-    if (infoErr->code == "cancelled" || infoErr->code == "device_lost" ||
-        infoErr->code == "stopping") {
-      stream_->shutdown(500);
-      return infoErr;
-    }
-  } else {
-    const zqwl::DeviceInfoReply dev = zqwl::parseDeviceInfoReply(infoReply);
-    std::lock_guard<std::mutex> lock(stateMu_);
-    if (!dev.model.empty()) hwInfo_.model = dev.model;
-    hwInfo_.firmwareVersion = dev.firmwareVersion;
-  }
-
-  const auto snCmd = zqwl::encodeReadSerialNumber();
-  zqwl::ConfigPacket snReply{};
-  auto snErr = sendConfigDuringOpen(snCmd.data(), snCmd.size(), 0x41, kHandshakeTimeoutMs, cancel,
-                                    &snReply);
-  if (snErr) {
-    if (snErr->code == "cancelled" || snErr->code == "device_lost" ||
-        snErr->code == "stopping") {
-      stream_->shutdown(500);
-      return snErr;
-    }
-  } else {
-    std::lock_guard<std::mutex> lock(stateMu_);
-    hwInfo_.serialNumber = zqwl::parseSerialNumberReply(snReply);
-  }
-
-  // 2. Configure each sub-channel parameters & filters
-  for (uint8_t ch = 0; ch < settings_.channelCount && ch < 4; ++ch) {
-    if (isStopping(&cancel)) {
-      stream_->shutdown(500);
-      return makeError("cancelled", "已取消");
-    }
-    const auto& cfg = settings_.channels[ch];
-    if (auto e = writeSubChannelParams(ch, cfg)) {
+  // 1. Read full 552-byte DEV configuration structure page-by-page (533B packets, matching V1.0.2).
+  const uint16_t pages = zqwl::devConfigPageCount(settings_.channelCount);
+  std::array<uint8_t, 1024> rawDevBuf{};
+  for (uint16_t page = 0; page < pages; ++page) {
+    std::array<uint8_t, zqwl::kDevPagePayloadBytes> payload{};
+    if (auto e = readDevPageDuringOpen(page, kConfigIoTimeoutMs, cancel, payload)) {
       stream_->shutdown(500);
       return e;
     }
-    if (cfg.filterEnabled || !cfg.filters.empty()) {
-      if (auto e = writeSubChannelFilters(ch, cfg.filterEnabled, cfg.filters)) {
+    std::memcpy(&rawDevBuf[static_cast<size_t>(page) * zqwl::kDevPagePayloadBytes], payload.data(),
+                payload.size());
+  }
+
+  zqwl::DevConfig dev{};
+  if (!zqwl::deserializeDevConfig(rawDevBuf.data(), zqwl::kDevStructBytes, dev)) {
+    stream_->shutdown(500);
+    return makeError("handshake_failed", "解析 CAN 设备 552 字节配置结构失败");
+  }
+  parser_.setProtocolVersion(dev.protocolVer);
+
+  // Extract device hardware metadata from DEV header.
+  {
+    std::lock_guard<std::mutex> lock(stateMu_);
+    const std::string model = zqwl::devConfigModelString(dev);
+    if (!model.empty()) hwInfo_.model = model;
+    hwInfo_.firmwareVersion = zqwl::devConfigSoftVerString(dev);
+    hwInfo_.bootVersion = zqwl::devConfigBootVerString(dev);
+    hwInfo_.serialNumber = zqwl::devConfigSerialString(dev);
+  }
+
+  // 2. Apply user sub-channel parameters & filters onto the read DEV struct,
+  // preserving device factory/reserved fields and protocolVer.
+  dev.useDllFlag = 0;
+  dev.updateFlag = 0;
+  dev.canRepeaterDir = 0;
+  for (uint8_t ch = 0; ch < 4; ++ch) {
+    if (ch < settings_.channelCount && ch < settings_.channels.size()) {
+      if (auto e = applySubChannelToDevConfig(dev, ch, settings_.channels[ch])) {
         stream_->shutdown(500);
         return e;
       }
+    } else {
+      dev.channels[ch].enableFlag = 0;
     }
   }
 
-  // 3. Apply system control (enable configured sub-channels, optional saveToFlash)
-  if (auto e = writeSystemControl(settings_.saveToFlash, false)) {
-    stream_->shutdown(500);
-    return e;
+  // 3. Write modified DEV struct back with Modbus CRC16 and verify 11-byte ACK per page.
+  const std::array<uint8_t, zqwl::kDevStructBytes> serialized = zqwl::serializeDevConfig(dev);
+  for (uint16_t page = 0; page < pages; ++page) {
+    if (auto e = writeDevPageDuringOpen(page, serialized, kConfigIoTimeoutMs, cancel)) {
+      stream_->shutdown(500);
+      return e;
+    }
   }
-  drainOpenReplies(40, cancel);
+
+  drainOpenReplies(30, cancel);
   if (isStopping(&cancel)) {
     stream_->shutdown(500);
     return makeError("cancelled", "已取消");
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(stateMu_);
+    devConfig_ = dev;
+    for (uint8_t ch = 0; ch < settings_.channelCount && ch < 4; ++ch) {
+      const bool en = settings_.channels[ch].enabled;
+      channelEnabled_[ch] = en;
+      status_.channels[ch].open = en;
+    }
   }
 
   opened_ = true;
@@ -852,6 +944,7 @@ void NativeZqwlCanTransport::forwardRepeater(const zqwl::CanFrame& rxFrame, int6
   fwd.txMode = zqwl::TransmitMode::Normal;
   std::vector<uint8_t> wire;
   if (!zqwl::encodeCanFrame(fwd, wire, nullptr)) return;
+  zqwl::padUsbCdcTxIfNeeded(wire, chCount);
   if (writeBytes(wire.data(), wire.size())) return;
 
   {
@@ -883,23 +976,35 @@ void NativeZqwlCanTransport::handleParsedPackets(const std::vector<zqwl::ParsedP
       ev.wallUs = wallUs();
       gate_.call([&](Sink& k) { k.onCanFrame(ev, monoNow); });
       forwardRepeater(p.frame, monoNow);
+    } else if (p.kind == zqwl::ParsedPacket::Kind::DevConfigAck) {
+      std::lock_guard<std::mutex> ackLock(cfgAckMu_);
+      if (waitingCfgAck_) {
+        cfgAckReceived_ = true;
+        cfgAckCv_.notify_all();
+      }
     } else if (p.kind == zqwl::ParsedPacket::Kind::Heartbeat) {
       CanDeviceStatus snapshot;
       {
         std::lock_guard<std::mutex> lock(stateMu_);
+        if (p.heartbeat.hasOpenFlags) sawHwOpenFlags_ = true;
         const uint8_t cnt = status_.channelCount;
         for (uint8_t i = 0; i < cnt && i < 4; ++i) {
           const auto& hbCh = p.heartbeat.channels[i];
           auto& st = status_.channels[i];
           st.index = i;
-          st.open = hbCh.open;
+          st.open = sawHwOpenFlags_ ? hbCh.open : channelEnabled_[i];
           st.busState = hbCh.busState;
           st.txErrorCount = hbCh.txErrorCount;
           st.rxErrorCount = hbCh.rxErrorCount;
           const auto bs = busLoad_.query(i, monoNow);
           st.busLoadPct = bs.busLoadPct;
-          st.txRateFps = hbCh.txRateFps != 0 ? hbCh.txRateFps : bs.txFps;
-          st.rxRateFps = hbCh.rxRateFps != 0 ? hbCh.rxRateFps : bs.rxFps;
+          if (p.heartbeat.isProtocolV11) {
+            st.txRateFps = bs.txFps;
+            st.rxRateFps = bs.rxFps;
+          } else {
+            st.txRateFps = hbCh.txRateFps != 0 ? hbCh.txRateFps : bs.txFps;
+            st.rxRateFps = hbCh.rxRateFps != 0 ? hbCh.rxRateFps : bs.rxFps;
+          }
         }
         snapshot = status_;
       }
@@ -961,8 +1066,14 @@ std::optional<Error> NativeZqwlCanTransport::sendCanFrame(const zqwl::CanFrame& 
     std::lock_guard<std::mutex> lock(stateMu_);
     if (frame.channel >= status_.channelCount)
       return makeError("invalid_field", "CAN 子通道号超出当前设备通道数");
-    if (!channelEnabled_[frame.channel] && !status_.channels[frame.channel].open)
+    if (sawHwOpenFlags_) {
+      if (!status_.channels[frame.channel].open) {
+        return makeError("invalid_state",
+                         "硬件心跳显示 CAN" + std::to_string(frame.channel) + " 未启动，请重新启动该子通道");
+      }
+    } else if (!channelEnabled_[frame.channel]) {
       return makeError("invalid_state", "CAN" + std::to_string(frame.channel) + " 尚未启动");
+    }
     arbBaud = subConfigs_[frame.channel].arbBaud;
     dataBaud = subConfigs_[frame.channel].dataBaud;
   }
@@ -970,6 +1081,7 @@ std::optional<Error> NativeZqwlCanTransport::sendCanFrame(const zqwl::CanFrame& 
   std::vector<uint8_t> wire;
   std::string err;
   if (!zqwl::encodeCanFrame(frame, wire, &err)) return makeError("invalid_field", err);
+  zqwl::padUsbCdcTxIfNeeded(wire, settings_.channelCount);
   if (auto e = writeBytes(wire.data(), wire.size())) return e;
 
   const int64_t t = nowUs();
@@ -982,57 +1094,75 @@ std::optional<Error> NativeZqwlCanTransport::sendCanFrame(const zqwl::CanFrame& 
 
 std::optional<Error> NativeZqwlCanTransport::configureSubChannel(
     uint8_t ch, const project::CanSubChannelConfig& cfg, bool saveToFlash) {
+  (void)saveToFlash;
   if (life_.stop.load()) return makeError("stopping", "通道正在关闭");
   if (!opened_ || shutDown_) return makeError("io_error", "CAN 设备未打开");
+
+  zqwl::DevConfig nextDev;
   {
     std::lock_guard<std::mutex> lock(stateMu_);
     if (ch >= status_.channelCount) return makeError("invalid_field", "CAN 子通道号超出范围");
+    nextDev = devConfig_;
   }
-  if (auto e = writeSubChannelParams(ch, cfg)) return e;
-  if (cfg.filterEnabled || !cfg.filters.empty()) {
-    if (auto e = writeSubChannelFilters(ch, cfg.filterEnabled, cfg.filters)) return e;
-  }
+  if (auto e = applySubChannelToDevConfig(nextDev, ch, cfg)) return e;
+  if (auto e = commitDevConfigLive(nextDev)) return e;
+
   {
     std::lock_guard<std::mutex> lock(stateMu_);
+    devConfig_ = nextDev;
     subConfigs_[ch] = cfg;
     channelEnabled_[ch] = cfg.enabled;
     status_.channels[ch].open = cfg.enabled;
   }
-  if (auto e = writeSystemControl(saveToFlash, false)) return e;
   return std::nullopt;
 }
 
 std::optional<Error> NativeZqwlCanTransport::setSubChannelEnabled(uint8_t ch, bool enabled,
                                                                   bool saveToFlash) {
+  (void)saveToFlash;
   if (life_.stop.load()) return makeError("stopping", "通道正在关闭");
   if (!opened_ || shutDown_) return makeError("io_error", "CAN 设备未打开");
+
+  zqwl::DevConfig nextDev;
   {
     std::lock_guard<std::mutex> lock(stateMu_);
     if (ch >= status_.channelCount) return makeError("invalid_field", "CAN 子通道号超出范围");
+    nextDev = devConfig_;
+  }
+  nextDev.channels[ch].enableFlag = enabled ? 1 : 0;
+  if (auto e = commitDevConfigLive(nextDev)) return e;
+
+  {
+    std::lock_guard<std::mutex> lock(stateMu_);
+    devConfig_ = nextDev;
     channelEnabled_[ch] = enabled;
     subConfigs_[ch].enabled = enabled;
     status_.channels[ch].open = enabled;
   }
-  return writeSystemControl(saveToFlash, false);
+  return std::nullopt;
 }
 
 std::optional<Error> NativeZqwlCanTransport::applyFilters(
     uint8_t ch, bool filterEnabled, const std::vector<project::CanFilterRule>& rules,
     bool saveToFlash) {
+  (void)saveToFlash;
   if (life_.stop.load()) return makeError("stopping", "通道正在关闭");
   if (!opened_ || shutDown_) return makeError("io_error", "CAN 设备未打开");
-  project::CanSubChannelConfig copy;
+
+  zqwl::DevConfig nextDev;
   {
     std::lock_guard<std::mutex> lock(stateMu_);
     if (ch >= status_.channelCount) return makeError("invalid_field", "CAN 子通道号超出范围");
+    nextDev = devConfig_;
+  }
+  if (auto e = applyFiltersToDevConfig(nextDev, ch, filterEnabled, rules)) return e;
+  if (auto e = commitDevConfigLive(nextDev)) return e;
+
+  {
+    std::lock_guard<std::mutex> lock(stateMu_);
+    devConfig_ = nextDev;
     subConfigs_[ch].filterEnabled = filterEnabled;
     subConfigs_[ch].filters = rules;
-    copy = subConfigs_[ch];
-  }
-  if (auto e = writeSubChannelParams(ch, copy)) return e;
-  if (auto e = writeSubChannelFilters(ch, filterEnabled, rules)) return e;
-  if (saveToFlash) {
-    if (auto e = writeSystemControl(true, false)) return e;
   }
   return std::nullopt;
 }
@@ -1040,15 +1170,27 @@ std::optional<Error> NativeZqwlCanTransport::applyFilters(
 std::optional<Error> NativeZqwlCanTransport::resetDevice() {
   if (life_.stop.load()) return makeError("stopping", "通道正在关闭");
   if (!opened_ || shutDown_) return makeError("io_error", "CAN 设备未打开");
+
+  zqwl::DevConfig nextDev;
   {
     std::lock_guard<std::mutex> lock(stateMu_);
+    nextDev = devConfig_;
+  }
+  for (uint8_t i = 0; i < 4; ++i) {
+    nextDev.channels[i].enableFlag = 0;
+  }
+  if (auto e = commitDevConfigLive(nextDev)) return e;
+
+  {
+    std::lock_guard<std::mutex> lock(stateMu_);
+    devConfig_ = nextDev;
     for (uint8_t i = 0; i < 4; ++i) {
       channelEnabled_[i] = false;
       status_.channels[i].open = false;
     }
     busLoad_.clearAll();
   }
-  return writeSystemControl(false, true);
+  return std::nullopt;
 }
 
 std::optional<Error> NativeZqwlCanTransport::setRepeaterMode(CanRepeaterMode mode) {
@@ -1062,6 +1204,10 @@ std::optional<Error> NativeZqwlCanTransport::setRepeaterMode(CanRepeaterMode mod
 
 void NativeZqwlCanTransport::requestStop() {
   life_.requestStop();
+  {
+    std::lock_guard<std::mutex> ackLock(cfgAckMu_);
+    cfgAckCv_.notify_all();
+  }
   stream_->requestStop();
 }
 
@@ -1069,10 +1215,19 @@ bool NativeZqwlCanTransport::shutdown(int timeoutMs) {
   if (shutDown_) return shutdownResult_;
   shutDown_ = true;
   if (opened_ && !life_.stop.load()) {
-    zqwl::SystemControlCmd off{};
-    const auto pkt = zqwl::encodeSystemControl(off);
+    zqwl::DevConfig offDev;
+    {
+      std::lock_guard<std::mutex> lock(stateMu_);
+      offDev = devConfig_;
+    }
+    for (uint8_t i = 0; i < 4; ++i) offDev.channels[i].enableFlag = 0;
+    const auto serialized = zqwl::serializeDevConfig(offDev);
+    const uint16_t pages = zqwl::devConfigPageCount(settings_.channelCount);
     std::lock_guard<std::mutex> lock(txMu_);
-    (void)stream_->write(pkt.data(), pkt.size());
+    for (uint16_t page = 0; page < pages; ++page) {
+      const auto pkt = zqwl::encodeDevConfigWritePage(page, serialized);
+      (void)stream_->write(pkt.data(), pkt.size());
+    }
   }
   requestStop();
   const int64_t deadline = nowUs() + static_cast<int64_t>(std::max(timeoutMs, 0)) * 1000;

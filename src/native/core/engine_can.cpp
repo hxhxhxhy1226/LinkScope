@@ -652,11 +652,6 @@ ApiResult Engine::canConfigureSubChannel(const std::string& channelId, const Jso
     return channelError(invalidField("channelIndex", "CAN 子通道号超出当前设备通道数"), channelId);
   }
   if (settings.driverMode == "native") {
-    if (sub.canfdStandard == "nonIso") {
-      return channelError(
-          invalidField("canfdStandard", "原生串口协议模式不支持 Non-ISO，请切换为 zlgcan DLL 模式"),
-          channelId);
-    }
     if (sub.workMode == "listenOnly") {
       return channelError(
           invalidField("workMode", "原生串口协议模式不支持只听模式，请切换为 zlgcan DLL 模式"),

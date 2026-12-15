@@ -64,15 +64,29 @@ struct VirtualZqwlFirmwareState {
   bool open = false;
   bool stop = false;
   bool disconnectOnNextRead = false;
+  bool silentHandshake = false;
+  bool failWriteAck = false;
   std::deque<uint8_t> rxQueue;
   zqwl::StreamParser hostToDeviceParser;
 
+  zqwl::DevConfig simDev{};
+  std::array<uint8_t, 1024> simRawBuf{};
   std::array<SimChannelState, 4> channels{};
-  std::vector<zqwl::ConfigPacket> receivedConfigs;
+  std::vector<zqwl::DevConfig> receivedDevConfigs;
   std::vector<zqwl::CanFrame> receivedTxFrames;
-  std::vector<std::array<uint8_t, 22>> rawConfigWrites;
   std::optional<uint8_t> autoReplyOnBaudCode;
   uint64_t autoReplyInjectedCount = 0;
+
+  VirtualZqwlFirmwareState() {
+    std::memcpy(simDev.softVer.data(), "V2.1", 4);
+    std::memcpy(simDev.model.data(), "UCANFD-200U\0", 12);
+    simDev.serialDate = {0x05, 0x29, 0x56, 0x2E};
+    simDev.serialCpuId = {0xA5D9B9C1u, 0, 0};
+    std::memcpy(simDev.bootVer.data(), "V1.0", 4);
+    simDev.protocolVer = 1;
+    const auto bytes = zqwl::serializeDevConfig(simDev);
+    std::memcpy(simRawBuf.data(), bytes.data(), bytes.size());
+  }
 
   void pushToHost(const uint8_t* data, size_t len) {
     {
@@ -122,6 +136,22 @@ struct VirtualZqwlFirmwareState {
     hb[12] = ch0Tec;
     hb[13] = ch0Rec;
     hb[16] = 0xA5;
+    pushToHost(hb.data(), hb.size());
+  }
+
+  void injectHeartbeat2ChV11(uint8_t statusBus, uint8_t bufStatus, uint8_t ch0Tec,
+                             uint8_t ch0Rec) {
+    std::array<uint8_t, 18> hb{};
+    hb[0] = 0x5A;
+    hb[1] = 0xFF;
+    hb[10] = statusBus;
+    hb[11] = bufStatus;
+    hb[12] = ch0Tec;
+    hb[13] = ch0Rec;
+    uint8_t x = 0;
+    for (size_t i = 0; i < 16; ++i) x ^= hb[i];
+    hb[16] = x;
+    hb[17] = 0xA5;
     pushToHost(hb.data(), hb.size());
   }
 
@@ -180,72 +210,76 @@ class VirtualZqwlStream final : public hal::CanByteStream {
     std::vector<zqwl::ParsedPacket> pkts;
     st_->hostToDeviceParser.feed(data, len, pkts);
     for (const auto& p : pkts) {
-      if (p.kind == zqwl::ParsedPacket::Kind::Config) {
-        st_->receivedConfigs.push_back(p.config);
-        std::array<uint8_t, 22> reply{};
-        reply[0] = 0x49;
-        reply[1] = 0x3B;
-        reply[2] = p.config.cmd;
-        reply[3] = p.config.rw;
-        reply[20] = 0x45;
-        reply[21] = 0x2E;
-        if (p.config.cmd == 0x40 && p.config.rw == 0x52) {
-          const char* model = "UCANFD-200U";
-          const char* fw = "V2.1";
-          std::memcpy(&reply[4], model, std::strlen(model));
-          std::memcpy(&reply[16], fw, std::strlen(fw));
-        } else if (p.config.cmd == 0x41 && p.config.rw == 0x52) {
-          const uint8_t sn[8] = {0x05, 0x29, 0x56, 0x2E, 0xC1, 0xB9, 0xD9, 0xA5};
-          std::memcpy(&reply[4], sn, 8);
-        } else if (p.config.cmd == 0x42 && p.config.rw == 0x57) {
-          const uint8_t ch = p.config.payload[0];
-          if (ch < 4) {
-            st_->channels[ch].customBaud = p.config.payload[1] != 0;
-            st_->channels[ch].baudCode = p.config.payload[2];
-            st_->channels[ch].filterMasterEnable = p.config.payload[13] != 0;
-            if (st_->autoReplyOnBaudCode && st_->channels[ch].baudCode == *st_->autoReplyOnBaudCode) {
-              zqwl::CanFrame f;
-              f.channel = ch;
-              f.id = 0x321;
-              f.format = zqwl::FrameFormat::Standard;
-              f.type = zqwl::FrameType::Data;
-              f.protocol = zqwl::Protocol::CanFd;
-              f.brs = true;
-              f.dlc = 4;
-              f.data[0] = 0xAA;
-              f.data[1] = 0xBB;
-              f.data[2] = 0xCC;
-              f.data[3] = 0xDD;
-              std::vector<uint8_t> wire;
-              if (zqwl::encodeCanFrame(f, wire, nullptr)) {
-                st_->rxQueue.insert(st_->rxQueue.end(), wire.begin(), wire.end());
-                ++st_->autoReplyInjectedCount;
-              }
+      if (p.kind == zqwl::ParsedPacket::Kind::DevConfigAck && p.devAck.op == 0x00) {
+        if (!st_->silentHandshake) {
+          const uint16_t page =
+              static_cast<uint16_t>((uint16_t(p.devAck.raw[3]) << 8) | p.devAck.raw[4]);
+          const auto serialized = zqwl::serializeDevConfig(st_->simDev);
+          const auto reply = zqwl::encodeDevConfigReplyPage(page, serialized);
+          st_->rxQueue.insert(st_->rxQueue.end(), reply.begin(), reply.end());
+        }
+      } else if (p.kind == zqwl::ParsedPacket::Kind::DevConfigPage && p.devPage.op == 0x01) {
+        CHECK(p.devPage.crcValid);
+        const size_t off = static_cast<size_t>(p.devPage.page) * zqwl::kDevPagePayloadBytes;
+        if (off + zqwl::kDevPagePayloadBytes <= st_->simRawBuf.size()) {
+          std::memcpy(&st_->simRawBuf[off], p.devPage.payload.data(), zqwl::kDevPagePayloadBytes);
+        }
+        zqwl::DevConfig parsed{};
+        if (zqwl::deserializeDevConfig(st_->simRawBuf.data(), zqwl::kDevStructBytes, parsed)) {
+          st_->simDev = parsed;
+          st_->receivedDevConfigs.push_back(parsed);
+          for (size_t ch = 0; ch < 4; ++ch) {
+            const auto& dc = parsed.channels[ch];
+            st_->channels[ch].enabled = dc.enableFlag != 0;
+            st_->channels[ch].filterMasterEnable = (dc.canTypeFilter & zqwl::kDevCanFilterEnBit) != 0;
+            st_->channels[ch].customBaud = (dc.baud.selfFlag & 0x01u) != 0;
+            st_->channels[ch].baudCode = dc.baud.arbitData;
+            for (size_t f = 0; f < zqwl::kMaxFiltersPerChannel; ++f) {
+              const auto& slot = dc.filters[f];
+              st_->channels[ch].filters[f].enabled =
+                  (slot.enFrameTypeMaskId & zqwl::kDevFilterEnableBit) != 0;
+              st_->channels[ch].filters[f].extended =
+                  (slot.enFrameTypeMaskId & zqwl::kDevFilterExtendedBit) != 0;
+              st_->channels[ch].filters[f].mask = slot.enFrameTypeMaskId & zqwl::kDevFilterMaskBits;
+              st_->channels[ch].filters[f].acceptId = slot.id & zqwl::kDevFilterMaskBits;
             }
           }
-          std::memcpy(&reply[4], p.config.payload.data(), 16);
-        } else if (p.config.cmd == 0x43 && p.config.rw == 0x57) {
-          const uint8_t ch = p.config.payload[0];
-          const uint8_t grp = p.config.payload[1];
-          if (ch < 4 && grp < 14) {
-            auto& slot = st_->channels[ch].filters[grp];
-            slot.enabled = p.config.payload[2] != 0;
-            slot.extended = p.config.payload[3] != 0;
-            slot.acceptId = (uint32_t(p.config.payload[4]) << 24) |
-                            (uint32_t(p.config.payload[5]) << 16) |
-                            (uint32_t(p.config.payload[6]) << 8) | uint32_t(p.config.payload[7]);
-            slot.mask = (uint32_t(p.config.payload[8]) << 24) |
-                        (uint32_t(p.config.payload[9]) << 16) |
-                        (uint32_t(p.config.payload[10]) << 8) | uint32_t(p.config.payload[11]);
-          }
-          std::memcpy(&reply[4], p.config.payload.data(), 16);
-        } else if (p.config.cmd == 0x44 && p.config.rw == 0x57) {
-          for (size_t i = 0; i < 4; ++i) {
-            st_->channels[i].enabled = p.config.payload[2 + i] != 0;
-          }
-          std::memcpy(&reply[4], p.config.payload.data(), 16);
         }
-        st_->rxQueue.insert(st_->rxQueue.end(), reply.begin(), reply.end());
+        if (!st_->failWriteAck) {
+          const std::array<uint8_t, 11> ack = {
+              0x49,
+              0x3B,
+              0x01,
+              static_cast<uint8_t>((p.devPage.page >> 8) & 0xFF),
+              static_cast<uint8_t>(p.devPage.page & 0xFF),
+              0x20,
+              0x00,
+              0x56,
+              0x32,
+              0x45,
+              0x2E};
+          st_->rxQueue.insert(st_->rxQueue.end(), ack.begin(), ack.end());
+        }
+        if (st_->autoReplyOnBaudCode && st_->channels[0].enabled &&
+            st_->channels[0].baudCode == *st_->autoReplyOnBaudCode) {
+          zqwl::CanFrame f;
+          f.channel = 0;
+          f.id = 0x321;
+          f.format = zqwl::FrameFormat::Standard;
+          f.type = zqwl::FrameType::Data;
+          f.protocol = zqwl::Protocol::CanFd;
+          f.brs = true;
+          f.dlc = 4;
+          f.data[0] = 0xAA;
+          f.data[1] = 0xBB;
+          f.data[2] = 0xCC;
+          f.data[3] = 0xDD;
+          std::vector<uint8_t> wire;
+          if (zqwl::encodeCanFrame(f, wire, nullptr)) {
+            st_->rxQueue.insert(st_->rxQueue.end(), wire.begin(), wire.end());
+            ++st_->autoReplyInjectedCount;
+          }
+        }
       } else if (p.kind == zqwl::ParsedPacket::Kind::CanFrame) {
         st_->receivedTxFrames.push_back(p.frame);
       }
@@ -951,6 +985,125 @@ EDT_TEST(engine_canfd_baudrate_auto_detection_quick_and_cancel) {
 
   CHECK_EQ(eng.closeChannel(chId).status, 200);
   eng.shutdown();
+}
+
+EDT_TEST(engine_canfd_handshake_failure_heartbeat_gate_and_non_iso) {
+  // 1. Silent handshake must fail cleanly with handshake_failed instead of false open!
+  {
+    auto fw = std::make_shared<VirtualZqwlFirmwareState>();
+    fw->silentHandshake = true;
+    engine::Options opt;
+    opt.transportFactory = [fw](const project::Channel& ch, std::atomic<uint64_t>*)
+        -> std::unique_ptr<hal::Transport> {
+      return hal::makeNativeZqwlCanTransport(std::get<project::CanFdSettings>(ch.settings),
+                                             std::make_unique<VirtualZqwlStream>(fw));
+    };
+    engine::Engine eng(std::move(opt));
+    Json def = make2ChCanChannelDef();
+    def["expectedRevision"] = "1";
+    const ApiResult created = eng.createChannel(def);
+    CHECK_EQ(created.status, 201);
+    const std::string chId = created.body.at("channel").at("id").get<std::string>();
+    const ApiResult opened = eng.openChannel(chId);
+    CHECK(opened.status == 200 || opened.status == 202);
+    const std::string opId = opened.body.at("operation").at("id").get<std::string>();
+    if (opened.status == 200) {
+      CHECK_EQ(opened.body.at("operation").at("state"), Json("failed"));
+      CHECK_EQ(opened.body.at("operation").at("error").at("code"), Json("handshake_failed"));
+    } else {
+      uint64_t cursor = 0;
+      std::vector<Json> bag;
+      CHECK(waitForCondition(
+          eng.hub(), cursor, bag,
+          [&](const std::vector<Json>& events) {
+            for (const auto& e : events) {
+              if (e.value("type", "") == "operation" && e.contains("operation")) {
+                const auto& op = e.at("operation");
+                if (op.value("id", "") == opId && op.value("state", "") == "failed" &&
+                    op.contains("error") && !op.at("error").is_null() &&
+                    op.at("error").value("code", "") == "handshake_failed") {
+                  return true;
+                }
+              }
+            }
+            return false;
+          },
+          3500));
+    }
+    CHECK_EQ(eng.closeChannel(chId).status, 200);
+    eng.shutdown();
+  }
+
+  // 2. Non-ISO CANFD + Heartbeat reporting open == false blocks TX loudly
+  {
+    auto fw = std::make_shared<VirtualZqwlFirmwareState>();
+    engine::Options opt;
+    opt.transportFactory = [fw](const project::Channel& ch, std::atomic<uint64_t>*)
+        -> std::unique_ptr<hal::Transport> {
+      return hal::makeNativeZqwlCanTransport(std::get<project::CanFdSettings>(ch.settings),
+                                             std::make_unique<VirtualZqwlStream>(fw));
+    };
+    engine::Engine eng(std::move(opt));
+    Json def = make2ChCanChannelDef();
+    def["settings"]["channels"][0]["canfdStandard"] = "nonIso";
+    def["settings"]["channels"][1]["protocol"] = "can";
+    def["expectedRevision"] = "1";
+    const ApiResult created = eng.createChannel(def);
+    CHECK_EQ(created.status, 201);
+    const std::string chId = created.body.at("channel").at("id").get<std::string>();
+    CHECK_EQ(eng.openChannel(chId).status, 200);
+
+    {
+      std::lock_guard<std::mutex> lock(fw->mu);
+      CHECK(!fw->receivedDevConfigs.empty());
+      const auto& lastCfg = fw->receivedDevConfigs.back();
+      CHECK_EQ(lastCfg.channels[0].canTypeFilter,
+               uint8_t(zqwl::kDevCanTypeFdBit | zqwl::kDevCanNonIsoBit));
+      CHECK_EQ(lastCfg.channels[1].canTypeFilter, uint8_t{0x00});
+    }
+
+    // Sub-case A: V1.1 18-byte heartbeat with status_bus = 0x00 (no open flags, UCANFD-100 style)
+    // must keep CAN0 TX enabled and deliver the frame cleanly.
+    uint64_t cursor = 0;
+    std::vector<Json> bag;
+    fw->injectHeartbeat2ChV11(0x00, 0x00, 0, 0);
+    CHECK(waitForCondition(eng.hub(), cursor, bag, [&](const std::vector<Json>& events) {
+      for (const auto& e : events) {
+        if (e.value("type", "") == "can.status") return true;
+      }
+      return false;
+    }));
+    const ApiResult txV11Allowed = eng.sendCanFrame(
+        chId, Json{{"channelIndex", 0}, {"id", 0x110}, {"dlc", 2}, {"dataHex", "AA BB"}});
+    CHECK_EQ(txV11Allowed.status, 200);
+    CHECK_EQ(txV11Allowed.body.at("operation").at("state"), Json("succeeded"));
+    {
+      std::lock_guard<std::mutex> lock(fw->mu);
+      CHECK(!fw->receivedTxFrames.empty());
+      CHECK_EQ(fw->receivedTxFrames.back().id, uint32_t{0x110});
+    }
+
+    // Sub-case B: Heartbeat explicitly reporting open flags (ch0=false, ch1=true) blocks ch0 TX loudly
+    fw->injectHeartbeat2Ch(false, true, zqwl::BusState::Normal, zqwl::BusState::Normal, 0, 0, 0, 0);
+    CHECK(waitForCondition(eng.hub(), cursor, bag, [&](const std::vector<Json>& events) {
+      for (const auto& e : events) {
+        if (e.value("type", "") == "can.status" && e.contains("subChannels") &&
+            e.at("subChannels").is_array() && !e.at("subChannels").empty() &&
+            e.at("subChannels")[0].value("open", true) == false)
+          return true;
+      }
+      return false;
+    }));
+
+    const ApiResult txBlocked = eng.sendCanFrame(
+        chId, Json{{"channelIndex", 0}, {"id", 0x111}, {"dlc", 2}, {"dataHex", "01 02"}});
+    CHECK_EQ(txBlocked.status, 200);
+    CHECK_EQ(txBlocked.body.at("operation").at("state"), Json("failed"));
+    CHECK_EQ(txBlocked.body.at("operation").at("error").at("code"), Json("invalid_state"));
+
+    CHECK_EQ(eng.closeChannel(chId).status, 200);
+    eng.shutdown();
+  }
 }
 
 EDT_TEST_MAIN()

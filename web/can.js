@@ -1536,10 +1536,9 @@ function syncSubcfgConstraints(ch, subIdx) {
   const workSel = $('can-sc-work');
   const dataSel = $('can-sc-data');
   const customChk = $('can-sc-custom');
-  for (const o of stdSel.children) if (o.value === 'nonIso') o.disabled = isNative;
+  for (const o of stdSel.children) if (o.value === 'nonIso') o.disabled = false;
   for (const o of workSel.children) if (o.value === 'listenOnly') o.disabled = isNative;
   if (isNative) {
-    if (stdSel.value === 'nonIso') stdSel.value = 'iso';
     if (workSel.value === 'listenOnly') workSel.value = 'normal';
   }
   const isFd = proto === 'canfd';

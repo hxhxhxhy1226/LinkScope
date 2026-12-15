@@ -67,6 +67,7 @@ struct ZlgChannelInitConfig {
       USHORT pad;
       UINT reserved;
     } canfd;
+    BYTE rawPad[64];
   };
 };
 

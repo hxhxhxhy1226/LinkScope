@@ -60,6 +60,36 @@ uint32_t readU32Be(const uint8_t* src) {
          uint32_t(src[3]);
 }
 
+void writeU16Le(uint8_t* dst, uint16_t v) {
+  dst[0] = static_cast<uint8_t>(v & 0xFF);
+  dst[1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+}
+
+void writeU32Le(uint8_t* dst, uint32_t v) {
+  dst[0] = static_cast<uint8_t>(v & 0xFF);
+  dst[1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+  dst[2] = static_cast<uint8_t>((v >> 16) & 0xFF);
+  dst[3] = static_cast<uint8_t>((v >> 24) & 0xFF);
+}
+
+uint16_t readU16Le(const uint8_t* src) {
+  return static_cast<uint16_t>(uint16_t(src[0]) | (uint16_t(src[1]) << 8));
+}
+
+uint32_t readU32Le(const uint8_t* src) {
+  return uint32_t(src[0]) | (uint32_t(src[1]) << 8) | (uint32_t(src[2]) << 16) |
+         (uint32_t(src[3]) << 24);
+}
+
+void appendHexBytes(const uint8_t* src, size_t n, std::string& out) {
+  static constexpr char kHex[] = "0123456789ABCDEF";
+  for (size_t i = 0; i < n; ++i) {
+    const uint8_t b = src[i];
+    out.push_back(kHex[(b >> 4) & 0x0F]);
+    out.push_back(kHex[b & 0x0F]);
+  }
+}
+
 std::string trimAsciiField(const uint8_t* p, size_t maxLen) {
   size_t len = 0;
   while (len < maxLen && p[len] != 0) ++len;
@@ -456,15 +486,201 @@ DeviceInfoReply parseDeviceInfoReply(const ConfigPacket& pkt) {
 }
 
 std::string parseSerialNumberReply(const ConfigPacket& pkt) {
-  static constexpr char kHex[] = "0123456789ABCDEF";
   std::string out;
   out.reserve(16);
-  for (size_t i = 0; i < 8; ++i) {
-    const uint8_t b = pkt.payload[i];
-    out.push_back(kHex[(b >> 4) & 0x0F]);
-    out.push_back(kHex[b & 0x0F]);
+  appendHexBytes(pkt.payload.data(), 8, out);
+  return out;
+}
+
+uint16_t modbusCrc16(const uint8_t* data, size_t len) {
+  uint16_t crc = 0xFFFFu;
+  if (!data) return crc;
+  for (size_t i = 0; i < len; ++i) {
+    crc ^= static_cast<uint16_t>(data[i]);
+    for (int bit = 0; bit < 8; ++bit) {
+      if ((crc & 0x0001u) != 0) {
+        crc = static_cast<uint16_t>((crc >> 1) ^ 0xA001u);
+      } else {
+        crc = static_cast<uint16_t>(crc >> 1);
+      }
+    }
+  }
+  return crc;
+}
+
+uint16_t devConfigPageCount(uint8_t channelCount) {
+  return channelCount >= 3 ? 2 : 1;
+}
+
+std::array<uint8_t, kDevStructBytes> serializeDevConfig(const DevConfig& dev) {
+  std::array<uint8_t, kDevStructBytes> out{};
+  std::memcpy(&out[0], dev.softVer.data(), 4);
+  std::memcpy(&out[4], dev.model.data(), 12);
+  std::memcpy(&out[16], dev.serialDate.data(), 4);
+  for (size_t i = 0; i < 3; ++i) {
+    writeU32Le(&out[20 + i * 4], dev.serialCpuId[i]);
+  }
+  std::memcpy(&out[32], dev.bootVer.data(), 4);
+  out[36] = dev.updateFlag;
+  out[37] = dev.canRepeaterDir;
+  out[38] = dev.useDllFlag;
+  out[39] = dev.protocolVer;
+
+  for (size_t ch = 0; ch < 4; ++ch) {
+    const size_t base = 40 + ch * 128;
+    const auto& c = dev.channels[ch];
+    out[base + 0] = c.canTypeFilter;
+    out[base + 1] = c.enableFlag;
+    out[base + 2] = c.resv2;
+    out[base + 3] = c.resv3;
+    out[base + 4] = c.baud.selfFlag;
+    out[base + 5] = c.baud.arbitData;
+    out[base + 6] = c.baud.arbSjw;
+    out[base + 7] = c.baud.arbTseg1;
+    out[base + 8] = c.baud.arbTseg2;
+    out[base + 9] = c.baud.dataSjw;
+    out[base + 10] = c.baud.dataTseg1;
+    out[base + 11] = c.baud.dataTseg2;
+    writeU16Le(&out[base + 12], c.baud.arbBrp);
+    writeU16Le(&out[base + 14], c.baud.dataBrp);
+    for (size_t f = 0; f < kMaxFiltersPerChannel; ++f) {
+      const size_t fOff = base + 16 + f * 8;
+      writeU32Le(&out[fOff + 0], c.filters[f].enFrameTypeMaskId);
+      writeU32Le(&out[fOff + 4], c.filters[f].id);
+    }
   }
   return out;
+}
+
+bool deserializeDevConfig(const uint8_t* data, size_t len, DevConfig& out) {
+  if (!data || len < kDevStructBytes) return false;
+  out = DevConfig{};
+  std::memcpy(out.softVer.data(), &data[0], 4);
+  std::memcpy(out.model.data(), &data[4], 12);
+  std::memcpy(out.serialDate.data(), &data[16], 4);
+  for (size_t i = 0; i < 3; ++i) {
+    out.serialCpuId[i] = readU32Le(&data[20 + i * 4]);
+  }
+  std::memcpy(out.bootVer.data(), &data[32], 4);
+  out.updateFlag = data[36];
+  out.canRepeaterDir = data[37];
+  out.useDllFlag = data[38];
+  out.protocolVer = data[39];
+
+  for (size_t ch = 0; ch < 4; ++ch) {
+    const size_t base = 40 + ch * 128;
+    auto& c = out.channels[ch];
+    c.canTypeFilter = data[base + 0];
+    c.enableFlag = data[base + 1];
+    c.resv2 = data[base + 2];
+    c.resv3 = data[base + 3];
+    c.baud.selfFlag = data[base + 4];
+    c.baud.arbitData = data[base + 5];
+    c.baud.arbSjw = data[base + 6];
+    c.baud.arbTseg1 = data[base + 7];
+    c.baud.arbTseg2 = data[base + 8];
+    c.baud.dataSjw = data[base + 9];
+    c.baud.dataTseg1 = data[base + 10];
+    c.baud.dataTseg2 = data[base + 11];
+    c.baud.arbBrp = readU16Le(&data[base + 12]);
+    c.baud.dataBrp = readU16Le(&data[base + 14]);
+    for (size_t f = 0; f < kMaxFiltersPerChannel; ++f) {
+      const size_t fOff = base + 16 + f * 8;
+      c.filters[f].enFrameTypeMaskId = readU32Le(&data[fOff + 0]);
+      c.filters[f].id = readU32Le(&data[fOff + 4]);
+    }
+  }
+  return true;
+}
+
+std::string devConfigModelString(const DevConfig& dev) {
+  return trimAsciiField(dev.model.data(), dev.model.size());
+}
+
+std::string devConfigSoftVerString(const DevConfig& dev) {
+  return trimAsciiField(dev.softVer.data(), dev.softVer.size());
+}
+
+std::string devConfigBootVerString(const DevConfig& dev) {
+  return trimAsciiField(dev.bootVer.data(), dev.bootVer.size());
+}
+
+std::string devConfigSerialString(const DevConfig& dev) {
+  bool anyNonZero = false;
+  for (uint8_t b : dev.serialDate) {
+    if (b != 0) anyNonZero = true;
+  }
+  for (uint32_t w : dev.serialCpuId) {
+    if (w != 0) anyNonZero = true;
+  }
+  if (!anyNonZero) return {};
+
+  std::string out;
+  const size_t cpuCount = (dev.serialCpuId[1] == 0 && dev.serialCpuId[2] == 0) ? 1 : 3;
+  out.reserve((4 + cpuCount * 4) * 2);
+  appendHexBytes(dev.serialDate.data(), dev.serialDate.size(), out);
+  for (size_t i = 0; i < cpuCount; ++i) {
+    uint8_t le[4];
+    writeU32Le(le, dev.serialCpuId[i]);
+    appendHexBytes(le, 4, out);
+  }
+  return out;
+}
+
+std::array<uint8_t, kDevConfigReadReqBytes> encodeDevConfigReadReq(uint16_t page) {
+  return {0x49,
+          0x3B,
+          0x00,
+          static_cast<uint8_t>((page >> 8) & 0xFF),
+          static_cast<uint8_t>(page & 0xFF),
+          0x01,
+          0x00,
+          0x00,
+          0x00,
+          0x45,
+          0x2E};
+}
+
+namespace {
+std::array<uint8_t, kDevConfigFrameBytes> encodeDevConfigPageCommon(
+    uint8_t op, uint16_t page, const std::array<uint8_t, kDevStructBytes>& devBytes) {
+  std::array<uint8_t, kDevConfigFrameBytes> pkt{};
+  pkt[0] = 0x49;
+  pkt[1] = 0x3B;
+  pkt[2] = op;
+  writeU16Be(&pkt[3], page);
+  pkt[5] = 0x20;
+  pkt[6] = 0x00;
+  const size_t startOff = static_cast<size_t>(page) * kDevPagePayloadBytes;
+  if (startOff < kDevStructBytes) {
+    const size_t copyLen = std::min(kDevPagePayloadBytes, kDevStructBytes - startOff);
+    std::memcpy(&pkt[7], &devBytes[startOff], copyLen);
+  }
+  const uint16_t crc = modbusCrc16(pkt.data(), 529);
+  writeU16Be(&pkt[529], crc);
+  pkt[531] = 0x45;
+  pkt[532] = 0x2E;
+  return pkt;
+}
+}  // namespace
+
+std::array<uint8_t, kDevConfigFrameBytes> encodeDevConfigWritePage(
+    uint16_t page, const std::array<uint8_t, kDevStructBytes>& devBytes) {
+  return encodeDevConfigPageCommon(0x01, page, devBytes);
+}
+
+std::array<uint8_t, kDevConfigFrameBytes> encodeDevConfigReplyPage(
+    uint16_t page, const std::array<uint8_t, kDevStructBytes>& devBytes) {
+  return encodeDevConfigPageCommon(0x00, page, devBytes);
+}
+
+void padUsbCdcTxIfNeeded(std::vector<uint8_t>& wire, uint8_t channelCount) {
+  if (channelCount == 1 && !wire.empty() && (wire.size() % kUsbCdcPacketBytes) == 0) {
+    wire.push_back(0xFF);
+    wire.push_back(0xFF);
+    wire.push_back(0xFF);
+    wire.push_back(0xFF);
+  }
 }
 
 bool encodeCanFrame(const CanFrame& frame, std::vector<uint8_t>& out, std::string* error) {
@@ -521,9 +737,23 @@ bool encodeCanFrame(const CanFrame& frame, std::vector<uint8_t>& out, std::strin
   return true;
 }
 
+namespace {
+
+uint8_t xorBytes(const uint8_t* data, size_t len) {
+  uint8_t x = 0;
+  for (size_t i = 0; i < len; ++i) x ^= data[i];
+  return x;
+}
+
+}  // namespace
+
 bool decodeHeartbeat(const uint8_t* data, size_t len, Heartbeat& out) {
   if (!data) return false;
-  if (len == kHeartbeat12Bytes && data[0] == 0x5A && data[1] == 0xFF && data[16] == 0xA5) {
+  const bool hb12V10 =
+      (len == kHeartbeat12Bytes && data[0] == 0x5A && data[1] == 0xFF && data[16] == 0xA5);
+  const bool hb12V11 = (len == kHeartbeat12V11Bytes && data[0] == 0x5A && data[1] == 0xFF &&
+                        data[17] == 0xA5 && data[16] == xorBytes(data, 16));
+  if (hb12V10 || hb12V11) {
     out = Heartbeat{};
     out.channelCount = 2;
     out.channels[0].txRateFps = readU16Be(&data[2]);
@@ -531,6 +761,9 @@ bool decodeHeartbeat(const uint8_t* data, size_t len, Heartbeat& out) {
     out.channels[1].txRateFps = readU16Be(&data[6]);
     out.channels[1].rxRateFps = readU16Be(&data[8]);
     const uint8_t st = data[10];
+    out.bufStatus = data[11];
+    out.hasOpenFlags = (st & 0x30u) != 0;
+    out.isProtocolV11 = hb12V11;
     out.channels[0].open = (st & 0x20u) != 0;
     out.channels[1].open = (st & 0x10u) != 0;
     out.channels[0].busState = static_cast<BusState>((st >> 2) & 0x03u);
@@ -541,7 +774,11 @@ bool decodeHeartbeat(const uint8_t* data, size_t len, Heartbeat& out) {
     out.channels[1].rxErrorCount = data[15];
     return true;
   }
-  if (len == kHeartbeat4Bytes && data[0] == 0x5A && data[1] == 0xFE && data[31] == 0xA5) {
+  const bool hb4V10 =
+      (len == kHeartbeat4Bytes && data[0] == 0x5A && data[1] == 0xFE && data[31] == 0xA5);
+  const bool hb4V11 = (len == kHeartbeat4V11Bytes && data[0] == 0x5A && data[1] == 0xFE &&
+                       data[32] == 0xA5 && data[31] == xorBytes(data, 31));
+  if (hb4V10 || hb4V11) {
     out = Heartbeat{};
     out.channelCount = 4;
     for (size_t ch = 0; ch < 4; ++ch) {
@@ -550,6 +787,9 @@ bool decodeHeartbeat(const uint8_t* data, size_t len, Heartbeat& out) {
     }
     const uint8_t st01 = data[18];
     const uint8_t st23 = data[19];
+    out.bufStatus = data[20];
+    out.hasOpenFlags = ((st01 | st23) & 0x30u) != 0;
+    out.isProtocolV11 = hb4V11;
     out.channels[0].open = (st01 & 0x20u) != 0;
     out.channels[1].open = (st01 & 0x10u) != 0;
     out.channels[0].busState = static_cast<BusState>((st01 >> 2) & 0x03u);
@@ -600,15 +840,71 @@ void StreamParser::feed(const uint8_t* data, size_t len, std::vector<ParsedPacke
         ++droppedBytes_;
         continue;
       }
-      if (pos + kConfigFrameBytes > buf_.size()) break;
-      ConfigPacket cfg{};
-      if (decodeConfigPacket(buf_.data() + pos, kConfigFrameBytes, cfg)) {
-        ParsedPacket pkt;
-        pkt.kind = ParsedPacket::Kind::Config;
-        pkt.config = cfg;
-        out.push_back(std::move(pkt));
-        pos += kConfigFrameBytes;
+      if (pos + 2 >= buf_.size()) break;
+      const uint8_t op = buf_[pos + 2];
+      if (op >= 0x40 && op <= 0x44) {
+        if (pos + kConfigFrameBytes > buf_.size()) break;
+        ConfigPacket cfg{};
+        if (decodeConfigPacket(buf_.data() + pos, kConfigFrameBytes, cfg)) {
+          ParsedPacket pkt;
+          pkt.kind = ParsedPacket::Kind::Config;
+          pkt.config = cfg;
+          out.push_back(std::move(pkt));
+          pos += kConfigFrameBytes;
+          continue;
+        }
+        ++pos;
+        ++droppedBytes_;
         continue;
+      }
+      if (op == 0x30 || op == 0x32) {
+        constexpr size_t kBaudResetFrameBytes = 19;
+        if (pos + kBaudResetFrameBytes > buf_.size()) break;
+        if (buf_[pos + 17] == 0x45 && buf_[pos + 18] == 0x2E) {
+          pos += kBaudResetFrameBytes;
+          continue;
+        }
+        ++pos;
+        ++droppedBytes_;
+        continue;
+      }
+      if (pos + kDevConfigAckBytes > buf_.size()) break;
+      const bool looksLike533Header =
+          (buf_[pos + 5] == 0x20 && buf_[pos + 6] == 0x00) ||
+          (buf_[pos + 5] == 0x02 && buf_[pos + 6] == 0x00) ||
+          (buf_[pos + 5] == 0x00 && buf_[pos + 6] == 0x02);
+      const bool has11End = (buf_[pos + 9] == 0x45 && buf_[pos + 10] == 0x2E);
+      const bool has533InBuffer = (pos + kDevConfigFrameBytes <= buf_.size() &&
+                                   buf_[pos + 531] == 0x45 && buf_[pos + 532] == 0x2E);
+      const bool prefer533Over11 =
+          has533InBuffer &&
+          (op == 0x00 ||
+           readU16Be(buf_.data() + pos + 529) == modbusCrc16(buf_.data() + pos, 529));
+      if (has11End && !prefer533Over11) {
+        ParsedPacket pkt;
+        pkt.kind = ParsedPacket::Kind::DevConfigAck;
+        pkt.devAck.op = op;
+        std::memcpy(pkt.devAck.raw.data(), buf_.data() + pos, kDevConfigAckBytes);
+        out.push_back(std::move(pkt));
+        pos += kDevConfigAckBytes;
+        continue;
+      }
+      if (has533InBuffer || looksLike533Header || op == 0x00 || op == 0x01 || op == 0x02 ||
+          op == 0x80 || op == 0x81) {
+        if (pos + kDevConfigFrameBytes > buf_.size()) break;
+        if (buf_[pos + 531] == 0x45 && buf_[pos + 532] == 0x2E) {
+          ParsedPacket pkt;
+          pkt.kind = ParsedPacket::Kind::DevConfigPage;
+          pkt.devPage.op = op;
+          pkt.devPage.page = readU16Be(buf_.data() + pos + 3);
+          std::memcpy(pkt.devPage.payload.data(), buf_.data() + pos + 7, kDevPagePayloadBytes);
+          pkt.devPage.crc16 = readU16Be(buf_.data() + pos + 529);
+          pkt.devPage.crcValid =
+              (pkt.devPage.crc16 == modbusCrc16(buf_.data() + pos, 529));
+          out.push_back(std::move(pkt));
+          pos += kDevConfigFrameBytes;
+          continue;
+        }
       }
       ++pos;
       ++droppedBytes_;
@@ -618,30 +914,44 @@ void StreamParser::feed(const uint8_t* data, size_t len, std::vector<ParsedPacke
     if (b0 == 0x5A) {
       if (pos + 1 >= buf_.size()) break;
       const uint8_t b1 = buf_[pos + 1];
-      if (b1 == 0xFF) {
-        if (pos + kHeartbeat12Bytes > buf_.size()) break;
+      if (b1 == 0xFF || b1 == 0xFE) {
+        const size_t lenV10 = (b1 == 0xFF) ? kHeartbeat12Bytes : kHeartbeat4Bytes;
+        const size_t lenV11 = (b1 == 0xFF) ? kHeartbeat12V11Bytes : kHeartbeat4V11Bytes;
         Heartbeat hb{};
-        if (decodeHeartbeat(buf_.data() + pos, kHeartbeat12Bytes, hb)) {
-          ParsedPacket pkt;
-          pkt.kind = ParsedPacket::Kind::Heartbeat;
-          pkt.heartbeat = hb;
-          out.push_back(std::move(pkt));
-          pos += kHeartbeat12Bytes;
-          continue;
+        size_t consumed = 0;
+        if (protocolVer_ == 1) {
+          if (pos + lenV11 <= buf_.size() && decodeHeartbeat(buf_.data() + pos, lenV11, hb)) {
+            consumed = lenV11;
+          } else if (pos + lenV10 <= buf_.size() &&
+                     xorBytes(buf_.data() + pos, lenV10 - 1) != 0xA5 &&
+                     decodeHeartbeat(buf_.data() + pos, lenV10, hb)) {
+            consumed = lenV10;
+          } else if (pos + lenV11 > buf_.size()) {
+            break;
+          }
+        } else if (protocolVer_ == 0) {
+          if (pos + lenV10 > buf_.size()) break;
+          if (decodeHeartbeat(buf_.data() + pos, lenV10, hb)) {
+            consumed = lenV10;
+          } else {
+            if (pos + lenV11 > buf_.size()) break;
+            if (decodeHeartbeat(buf_.data() + pos, lenV11, hb)) consumed = lenV11;
+          }
+        } else {
+          if (pos + lenV11 <= buf_.size() && decodeHeartbeat(buf_.data() + pos, lenV11, hb)) {
+            consumed = lenV11;
+          } else if (pos + lenV10 <= buf_.size() && decodeHeartbeat(buf_.data() + pos, lenV10, hb)) {
+            consumed = lenV10;
+          } else if (pos + lenV11 > buf_.size()) {
+            break;
+          }
         }
-        ++pos;
-        ++droppedBytes_;
-        continue;
-      }
-      if (b1 == 0xFE) {
-        if (pos + kHeartbeat4Bytes > buf_.size()) break;
-        Heartbeat hb{};
-        if (decodeHeartbeat(buf_.data() + pos, kHeartbeat4Bytes, hb)) {
+        if (consumed > 0) {
           ParsedPacket pkt;
           pkt.kind = ParsedPacket::Kind::Heartbeat;
           pkt.heartbeat = hb;
           out.push_back(std::move(pkt));
-          pos += kHeartbeat4Bytes;
+          pos += consumed;
           continue;
         }
         ++pos;
