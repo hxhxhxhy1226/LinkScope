@@ -1,0 +1,67 @@
+name: Windows CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    name: Build, Test & Package (${{ matrix.toolchain }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: [ msvc, mingw ]
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Setup MSYS2 UCRT64 toolchain
+        if: matrix.toolchain == 'mingw'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-ninja
+
+      - name: Environment self-check
+        shell: pwsh
+        run: .\scripts\doctor.ps1
+
+      - name: Build and run C++ & Node tests
+        shell: pwsh
+        run: .\scripts\test.ps1 -Toolchain ${{ matrix.toolchain }} -RequireNode
+
+      - name: Build and audit portable package
+        shell: pwsh
+        run: .\scripts\package.ps1 -Toolchain ${{ matrix.toolchain }} -SkipTests -OutDir dist\${{ matrix.toolchain }}
+
+      - name: Clean-PATH standalone smoke test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Get-ChildItem -Path "dist\${{ matrix.toolchain }}" -Filter "EmbeddedDebugTerminal-*-win64.zip" | Select-Object -First 1
+          $stage = Join-Path $env:RUNNER_TEMP "LinkScope 干净环境测试-${{ matrix.toolchain }}"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          Expand-Archive -Path $zip.FullName -DestinationPath $stage -Force
+          $pkgDir = Get-ChildItem -Path $stage -Directory | Select-Object -First 1
+          $exe = Join-Path $pkgDir.FullName "EmbeddedDebugTerminal.exe"
+          if (-not (Test-Path $exe)) { throw "Missing EXE in extracted package" }
+          if (-not (Test-Path (Join-Path $pkgDir.FullName "web\index.html"))) { throw "Missing web/index.html" }
+          if (-not (Test-Path (Join-Path $pkgDir.FullName "drivers\zlgcan.dll"))) { throw "Missing drivers/zlgcan.dll" }
+          Write-Host "Extracted package verified at: $($pkgDir.FullName)"
+
+      - name: Upload portable package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LinkScope-win64-${{ matrix.toolchain }}
+          path: |
+            dist/${{ matrix.toolchain }}/EmbeddedDebugTerminal-*-win64.zip
+            dist/${{ matrix.toolchain }}/SHA256SUMS-*.txt
+          retention-days: 14
