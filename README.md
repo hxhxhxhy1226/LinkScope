@@ -15,7 +15,7 @@ Windows C++17 原生服务独占底层硬件通信，系统浏览器提供零外
 ![License](https://img.shields.io/badge/License-MIT-1a7f37)
 ![Channels](https://img.shields.io/badge/Serial%20%C2%B7%20RTT-TCP%20%C2%B7%20UDP%20%C2%B7%20Modbus%20%C2%B7%20CANFD-0969da)
 ![Waveform](https://img.shields.io/badge/VOFA%2B-实时波形-1a7f37)
-![Stars](https://img.shields.io/github/stars/hxhxhxhy1226/-?style=flat&color=0969da)
+![Stars](https://img.shields.io/github/stars/hxhxhxhy1226/LinkScope?style=flat&color=0969da)
 
 [下载免编译便携版 (Releases)](../../releases/latest) · [下载源码 ZIP](../../archive/refs/heads/main.zip) · [快速开始](#快速开始) · [功能亮点](#功能亮点) · [使用指南](docs/GETTING_STARTED.md)
 
@@ -63,7 +63,7 @@ LinkScope 面向**嵌入式固件开发与现场多协议联调**，由 Windows 
 
 ```powershell
 # 1. 克隆仓库
-git clone https://github.com/hxhxhxhy1226/-.git LinkScope
+git clone https://github.com/hxhxhxhy1226/LinkScope.git
 cd LinkScope
 
 # 2. 双击或运行 start.bat：自动检测本机编译器与 CMake，首次编译后立即启动软件
