@@ -1,0 +1,110 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 21,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "msvc-release",
+      "displayName": "Visual Studio 2022 (MSVC x64 Release)",
+      "description": "Build standalone x64 Release binaries with Visual Studio 2022 and static CRT.",
+      "generator": "Visual Studio 17 2022",
+      "architecture": {
+        "value": "x64",
+        "strategy": "set"
+      },
+      "binaryDir": "${sourceDir}/build/msvc"
+    },
+    {
+      "name": "msvc-vs2019-release",
+      "displayName": "Visual Studio 2019 (MSVC x64 Release)",
+      "description": "Build standalone x64 Release binaries with Visual Studio 2019 and static CRT.",
+      "generator": "Visual Studio 16 2019",
+      "architecture": {
+        "value": "x64",
+        "strategy": "set"
+      },
+      "binaryDir": "${sourceDir}/build/msvc2019"
+    },
+    {
+      "name": "mingw-ninja-release",
+      "displayName": "MinGW-w64 + Ninja (x64 Release)",
+      "description": "Build statically linked x64 Release binaries with MinGW-w64 g++ and Ninja.",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/mingw",
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "g++",
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
+      "name": "mingw-make-release",
+      "displayName": "MinGW-w64 + MinGW Makefiles (x64 Release)",
+      "description": "Build statically linked x64 Release binaries with MinGW-w64 g++ without Ninja.",
+      "generator": "MinGW Makefiles",
+      "binaryDir": "${sourceDir}/build/mingw-make",
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "g++",
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "msvc-release",
+      "configurePreset": "msvc-release",
+      "configuration": "Release"
+    },
+    {
+      "name": "msvc-vs2019-release",
+      "configurePreset": "msvc-vs2019-release",
+      "configuration": "Release"
+    },
+    {
+      "name": "mingw-ninja-release",
+      "configurePreset": "mingw-ninja-release"
+    },
+    {
+      "name": "mingw-make-release",
+      "configurePreset": "mingw-make-release"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "msvc-release",
+      "configurePreset": "msvc-release",
+      "configuration": "Release",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error",
+        "jobs": 4
+      }
+    },
+    {
+      "name": "mingw-ninja-release",
+      "configurePreset": "mingw-ninja-release",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error",
+        "jobs": 4
+      }
+    },
+    {
+      "name": "mingw-make-release",
+      "configurePreset": "mingw-make-release",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error",
+        "jobs": 4
+      }
+    }
+  ]
+}
