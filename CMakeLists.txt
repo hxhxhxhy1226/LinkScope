@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(EmbeddedDebugTerminal VERSION 0.9.0 LANGUAGES CXX)
+project(EmbeddedDebugTerminal VERSION 0.9.2 LANGUAGES CXX)
 
 if(NOT WIN32)
   message(FATAL_ERROR "EmbeddedDebugTerminal targets Windows 10/11 only.")
@@ -132,6 +132,12 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/tools/dev_server.cpp)
   if(MINGW)
     target_link_options(edt_dev_server PRIVATE -municode)  # wmain
   endif()
+endif()
+
+if(EXISTS ${CMAKE_SOURCE_DIR}/tools/canfd_probe.cpp)
+  add_executable(edt_canfd_probe EXCLUDE_FROM_ALL ${CMAKE_SOURCE_DIR}/tools/canfd_probe.cpp)
+  target_link_libraries(edt_canfd_probe PRIVATE edt_lib)
+  target_link_options(edt_canfd_probe PRIVATE ${EDT_STATIC_FLAGS})
 endif()
 
 enable_testing()
