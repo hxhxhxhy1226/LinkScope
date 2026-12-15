@@ -120,7 +120,7 @@ globalThis.document = {
     ? [...radios.values()].find((r) => r.checked)
     : radios.get(query.match(/value="([^"]+)"/)?.[1]),
   querySelectorAll: (query) => query === 'dialog'
-    ? [get('dlg-confirm'), get('dlg-channel'), get('dlg-can-info'), get('dlg-can-filters'), get('dlg-can-subcfg'), get('dlg-can-calc')]
+    ? [get('dlg-confirm'), get('dlg-channel'), get('dlg-jlink-device'), get('dlg-can-info'), get('dlg-can-filters'), get('dlg-can-subcfg'), get('dlg-can-calc')]
     : query === 'input[name="term-view"]' ? [...viewRadios.values()]
       : query === 'input[name="filter-dir"]' ? [...dirRadios.values()]
         : query === 'input[name="send-mode"]' ? [...modeRadios.values()]
@@ -1160,4 +1160,46 @@ await test('v0.8.1 composer fold toggle collapses sendbar and auto-expands on mo
   assert.equal(cmp.classList.contains('folded'), true);
   fillSendbar({ encoding: 'text', data: 'AT' });
   assert.equal(cmp.classList.contains('folded'), false, 'filling preset must auto-expand folded composer');
+});
+
+await test('J-Link target device picker searches catalog, filters and populates device input', async () => {
+  pending.splice(0);
+  openChannelDialog({ type: 'jlinkRtt' });
+  get('ch-rtt-device').value = 'STM32F411';
+  const before = requests.length;
+  await get('ch-rtt-pick-device').fire('click');
+  assert.equal(get('dlg-jlink-device').open, true);
+  assert.equal(get('jdev-query').value, 'STM32F411');
+  assert.equal(requests.length, before + 1);
+  assert.equal(requests.at(-1).url, '/api/v1/jlink-devices/search');
+  assert.deepEqual(JSON.parse(requests.at(-1).init.body), {
+    manufacturer: '', core: '', query: 'STM32F411', limit: 300,
+  });
+
+  pending.pop()(response({
+    source: 'jlink_dll',
+    total: 12144,
+    matched: 2,
+    manufacturers: ['ST', 'GigaDevice'],
+    cores: ['Cortex-M3', 'Cortex-M4'],
+    devices: [
+      { manufacturer: 'ST', name: 'STM32F411CC', core: 'Cortex-M4', flashKB: 256, ramKB: 128 },
+      { manufacturer: 'ST', name: 'STM32F411CE', core: 'Cortex-M4', flashKB: 512, ramKB: 128 },
+    ],
+  }));
+  await new Promise((r) => setTimeout(r, 0));
+
+  const rows = get('jdev-rows').children;
+  assert.equal(rows.length, 2);
+  assert.ok(get('jdev-source').textContent.includes('12,144'));
+  assert.equal(get('jdev-ok').disabled, true);
+  await rows[1].fire('click');
+  assert.equal(get('jdev-ok').disabled, false);
+  assert.ok(get('jdev-selected-info').textContent.includes('STM32F411CE'));
+  await get('jdev-ok').fire('click');
+  assert.equal(get('dlg-jlink-device').open, false);
+  assert.equal(get('dlg-channel').open, true);
+  assert.equal(get('ch-rtt-device').value, 'STM32F411CE');
+
+  await get('ch-cancel').fire('click');
 });

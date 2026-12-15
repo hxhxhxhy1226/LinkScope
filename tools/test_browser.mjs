@@ -843,9 +843,9 @@ try {
     await page.locator('input[name="send-mode"][value="single"]').check();
     await page.locator('#send-checksum').selectOption('');
 
-    // 4. VOFA+ Waveform oscilloscope: FireWater + Canvas pixels + Theme redraw + Zoom/Pan/Crosshair + Quick Tune target isolation + CustomFrame + CSV download + JustFloat + UDP source isolation
+    // 4. VOFA+ Waveform oscilloscope: FireWater + Canvas pixels + Theme redraw + Zoom/Pan/Crosshair + Quick Tune + CustomFrame + CSV download + JustFloat + UDP source isolation
+    await selectChannel('回环 TCP 客户端');
     await showView('waveform');
-    await page.locator('#wf-channel').selectOption(clientId);
     await page.locator('#wf-proto').selectOption('firewater');
     await page.locator('#wf-clear').click();
 
@@ -888,7 +888,7 @@ try {
     assert.equal(pausedCount, 4, 'paused waveform must not ingest incoming points');
     await page.locator('#wf-pause').click();
 
-    // Crosshair hover + drag pan + wheel zoom
+    // Crosshair hover + drag pan + wheel zoom + right Y-axis zoom + dual cursors + Auto fit
     const canvasBox = await page.locator('#wf-canvas').boundingBox();
     await page.mouse.move(canvasBox.x + canvasBox.width * 0.6, canvasBox.y + canvasBox.height * 0.5);
     await page.mouse.down();
@@ -898,9 +898,26 @@ try {
     const zoomedWin = await page.evaluate(async () => (await import('/waveform.js')).getWaveformSnapshot().windowPoints);
     assert.ok(zoomedWin < 500, 'wheel zoom-in must shrink windowPoints');
 
-    // Fixed listener A (clientId) while selected send channel is B (udpId): quick-tune MUST transmit to B only!
-    await selectChannel('回环 UDP');
+    // Right Y-axis strip wheel zoom unlocks Y autoScale; Auto button restores autoScale & live edge
+    await page.mouse.move(canvasBox.x + canvasBox.width - 24, canvasBox.y + canvasBox.height * 0.5);
+    await page.mouse.wheel(0, -120);
+    const yUnlocked = await page.evaluate(async () => (await import('/waveform.js')).getWaveformSnapshot().autoScale);
+    assert.equal(yUnlocked, false, 'wheel over right Y-axis must unlock autoScale');
+    await page.locator('#wf-auto-btn').click();
+    const yAutoRestored = await page.evaluate(async () => (await import('/waveform.js')).getWaveformSnapshot().autoScale);
+    assert.equal(yAutoRestored, true, 'Auto button must restore Y autoScale');
+
+    // Dual vertical cursor toggle shows measurement bar and closes cleanly
+    await page.locator('#wf-cursor-btn').click();
+    await page.locator('#wf-cursor-panel').waitFor({ state: 'visible' });
+    await page.locator('#wf-cursor-close').click();
+    await page.locator('#wf-cursor-panel').waitFor({ state: 'hidden' });
+
+    // Fixed listener A (clientId) while selected send channel is B (udpId): docked quick-tune MUST transmit to B only, and supports collapse/expand!
+    await page.evaluate(async (id) => (await import('/waveform.js')).setWaveformListenChannel(id), clientId);
+    await page.evaluate(async (id) => (await import('/state.js')).select(id), udpId);
     await showView('waveform');
+    assert.equal(await page.locator('#wf-tune-body').isVisible(), true, 'docked quick-tune panel in right sidebar must start expanded');
     await page.waitForFunction(() => document.querySelector('#wf-tx-target').textContent.includes('回环 UDP'));
     resetRx();
     const udpRecvQuick = receiveUdp();
@@ -912,6 +929,10 @@ try {
     await sleep(80);
     assert.equal(rxBuf.length, 0, 'quick-tune sent to selected channel B must NOT transmit to fixed listener A');
     assert.equal(await page.evaluate(async () => (await import('/waveform.js')).getWaveformSnapshot().effectiveChannelId), clientId);
+    await page.locator('#wf-tune-toggle').click();
+    await page.locator('#wf-tune-body').waitFor({ state: 'hidden' });
+    await page.locator('#wf-tune-toggle').click();
+    await page.locator('#wf-tune-body').waitFor({ state: 'visible' });
 
     // Light & Dark waveform screenshots + verify real theme redraw changed canvas background pixel
     await page.screenshot({ path: path.join(output, 'waveform-light.png') });
@@ -926,7 +947,6 @@ try {
     // 4b. CustomFrame UI strict error, scale=0, real TCP streaming & actual CSV file download
     await selectChannel('回环 TCP 客户端');
     await showView('waveform');
-    await page.locator('#wf-channel').selectOption(clientId);
     await page.locator('#wf-proto').selectOption('custom');
     await page.locator('#wf-custom-bar').waitFor({ state: 'visible' });
     await page.locator('#wf-cf-header').fill('ZZ');
@@ -993,7 +1013,8 @@ try {
     assert.deepEqual(jfSnap.channels.map((c) => c.latest), [2.0, -1.5, 4.25]);
 
     // 4d. UDP source isolation: two independent UDP endpoints send interleaved fragmented lines
-    await page.locator('#wf-channel').selectOption(udpId);
+    await selectChannel('回环 UDP');
+    await showView('waveform');
     await page.locator('#wf-proto').selectOption('firewater');
     await page.locator('#wf-clear').click();
     udpPeer2 = dgram.createSocket('udp4');
@@ -1025,7 +1046,8 @@ try {
       await sleep(80);
       await checkNoHorizontalOverflow(`waveform-custom-${vp.tag}`);
       assert.ok(await page.locator('#wf-pause').isVisible());
-      assert.ok(await page.locator('#wf-tx-send').isVisible());
+      assert.ok(await page.locator('#wf-auto-btn').isVisible());
+      assert.ok(await page.locator('#wf-tune-toggle').isVisible());
       if (vp.tag === '640x720') await page.screenshot({ path: path.join(output, 'waveform-narrow.png') });
 
       await showView('terminal');

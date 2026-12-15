@@ -315,18 +315,18 @@ function csvRecords(csv) {
   }
   assert.equal(quoted, false); return rows;
 }
-await test('Ring 5000-point bound, chronological wrap, ragged channels and quoted CSV names', () => {
+await test('Ring 50000-point bound, chronological wrap, ragged channels and quoted CSV names', () => {
   const ring = new wf.WaveformRing(); const storage = ring.series[0];
-  for (let i = 0; i < 20000; i++) ring.push(i % 2 ? [i] : [i, -i], ['A,"line\nname', 'B'], 1000 + i);
-  assert.equal(ring.count, 5000); assert.equal(ring.totalSamples, 20000); assert.equal(ring.series[0], storage);
+  for (let i = 0; i < 60000; i++) ring.push(i % 2 ? [i] : [i, -i], ['A,"line\nname', 'B'], 1000 + i);
+  assert.equal(ring.count, 50000); assert.equal(ring.totalSamples, 60000); assert.equal(ring.series[0], storage);
   const rows = csvRecords(ring.toCsv());
-  assert.equal(rows.length, 5001); assert.deepEqual(rows[0], ['sample_index', 'timestamp_ms', 'A,"line\nname', 'B']);
-  assert.deepEqual(rows[1], ['15000', '16000', '15000', '-15000']);
-  assert.deepEqual(rows.at(-1), ['19999', '20999', '19999', '']);
-  assert.equal(ring.min[0], 0); assert.equal(ring.max[0], 19999);
+  assert.equal(rows.length, 50001); assert.deepEqual(rows[0], ['sample_index', 'timestamp_ms', 'A,"line\nname', 'B']);
+  assert.deepEqual(rows[1], ['10000', '11000', '10000', '-10000']);
+  assert.deepEqual(rows.at(-1), ['59999', '60999', '59999', '']);
+  assert.equal(ring.min[0], 0); assert.equal(ring.max[0], 59999);
 });
 await test('Ring invalid samples/capacities and clear retain no stale channel state', () => {
-  for (const size of [0, -1, 5001, 1.5, NaN, Infinity, '4']) assert.throws(() => new wf.WaveformRing(size), RangeError);
+  for (const size of [0, -1, wf.WF_MAX_CAPACITY + 1, 1.5, NaN, Infinity, '4']) assert.throws(() => new wf.WaveformRing(size), RangeError);
   const ring = new wf.WaveformRing(4);
   assert.equal(ring.push([NaN, Infinity]), false); assert.equal(ring.count, 0);
   ring.push([1, 2], ['A', 'B'], 10); ring.push([3], null, 11); ring.visible[0] = false;
@@ -572,5 +572,79 @@ await test('A late quick-tune result cannot overwrite the new project note after
     } }) });
     await sending; assert.equal(get('wf-tx-note').textContent, '新工程');
   } finally { globalThis.fetch = oldFetch; }
+  flushFrames();
+});
+
+await test('VOFA+ Y-axis zoom/pan, dual vertical cursors, channel prefs, capacity resize, decimation and docked quick-tune', async () => {
+  setupChannel(); get('view-waveform').hidden = false;
+  // Docked quick-tune panel starts expanded in the bottom-right sidebar and can collapse/expand cleanly
+  assert.equal(wf.getWaveformSnapshot().tuneExpanded, true);
+  assert.equal(get('wf-tune-body').hidden, false);
+  await get('wf-tune-toggle').fire('click'); flushFrames();
+  assert.equal(wf.getWaveformSnapshot().tuneExpanded, false);
+  assert.equal(get('wf-tune-body').hidden, true);
+  await get('wf-tune-toggle').fire('click'); flushFrames();
+  assert.equal(wf.getWaveformSnapshot().tuneExpanded, true);
+  assert.equal(get('wf-tune-body').hidden, false);
+
+  // Push 2000 samples (triggers pixel-column Min-Max decimation when windowPoints=2000 on 640px canvas)
+  for (let i = 0; i < 2000; i++) {
+    const a = Math.sin((i * 2 * Math.PI) / 100) * 100;
+    const b = Math.sin((i * 2 * Math.PI) / 100 - (2 * Math.PI) / 3) * 100;
+    const c = Math.sin((i * 2 * Math.PI) / 100 + (2 * Math.PI) / 3) * 100;
+    wf.ingestWaveformBytes('a', utf8(`${a.toFixed(2)},${b.toFixed(2)},${c.toFixed(2)}\n`), 10000 + i * 10);
+  }
+  get('wf-window').value = '2000'; await get('wf-window').fire('change');
+  flushFrames();
+  assert.equal(wf.getWaveformSnapshot().canvasError, '');
+  assert.equal(wf.getWaveformSnapshot().sampleCount, 2000);
+
+  // Y-axis zoom & pan unlock autoScale and Auto-Fit restores both autoScale and live edge
+  assert.equal(wf.zoomWaveformY(0.5, 0.5), true);
+  assert.equal(wf.getWaveformSnapshot().autoScale, false);
+  const zoomedMin = wf.getWaveformSnapshot().yMinLock;
+  assert.equal(wf.panWaveformY(0.2), true);
+  assert.ok(wf.getWaveformSnapshot().yMinLock > zoomedMin);
+  assert.equal(wf.setWaveformAutoFit(), true);
+  assert.equal(wf.getWaveformSnapshot().autoScale, true);
+  assert.equal(wf.getWaveformSnapshot().panOffset, 0);
+
+  // Dual vertical cursors compute exact ΔN, Δt (ms) and frequency (Hz)
+  assert.equal(wf.setWaveformCursorMode('dual'), true);
+  assert.equal(wf.setWaveformCursors(100, 200), true);
+  flushFrames();
+  const cSnap = wf.getWaveformSnapshot();
+  assert.equal(cSnap.cursorMode, 'dual');
+  assert.equal(cSnap.cursors.dSeq, 100);
+  assert.equal(cSnap.cursors.dtMs, 1000);
+  assert.equal(cSnap.cursors.freqHz, 1);
+  assert.match(get('wf-cursor-summary').textContent, /ΔN=100/);
+  assert.match(get('wf-cursor-summary').textContent, /f=1\.00 Hz/);
+  assert.equal(wf.setWaveformCursorMode('hover'), true);
+
+  // Channel prefs: rename, color, gain, offset, decimals and CSV output + full reset
+  assert.equal(wf.setWaveformDecimals(2), true);
+  assert.equal(wf.setWaveformChannelPref(0, { customName: 'Ua', color: '#112233', gain: 2, offset: 5 }), true);
+  flushFrames();
+  const pSnap = wf.getWaveformSnapshot();
+  assert.equal(pSnap.decimals, 2);
+  assert.equal(pSnap.channels[0].name, 'Ua');
+  assert.equal(pSnap.channels[0].color, '#112233');
+  assert.equal(pSnap.channels[0].gain, 2);
+  assert.equal(pSnap.channels[0].offset, 5);
+  assert.ok(pSnap.csv.startsWith('sample_index,timestamp_ms,Ua,CH1,CH2\n'));
+
+  // Capacity resize keeps chronological latest samples
+  assert.equal(wf.setWaveformCapacity(1000), true);
+  assert.equal(wf.getWaveformSnapshot().capacity, 1000);
+  assert.equal(wf.getWaveformSnapshot().sampleCount, 1000);
+  assert.equal(wf.setWaveformCapacity(wf.WF_CAPACITY), true);
+
+  // Reset restores defaults
+  assert.equal(wf.resetWaveformChannelPrefs(), true);
+  assert.equal(wf.getWaveformSnapshot().decimals, 4);
+  assert.equal(wf.getWaveformSnapshot().channels[0].name, 'CH0');
+  assert.equal(wf.getWaveformSnapshot().channels[0].gain, 1);
+  assert.equal(wf.getWaveformSnapshot().channels[0].offset, 0);
   flushFrames();
 });

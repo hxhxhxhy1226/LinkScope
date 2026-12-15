@@ -57,6 +57,42 @@ let activeCanSub = 0;
 let pendingSerialCanSwitch = null;
 const typeCards = new Map();
 
+// J-Link 目标芯片选择器状态（仿官方 Target Device Settings）
+const JDEV_QUICK_MANUS = ['ST', 'GigaDevice', 'NXP', 'Nordic Semi', 'ArteryTek', 'Geehy', 'TI', 'Renesas', 'Infineon', 'Microchip'];
+const JDEV_CLIENT_FALLBACK = [
+  { manufacturer: 'ST', name: 'STM32F103C8', core: 'Cortex-M3', flashKB: 64, ramKB: 20 },
+  { manufacturer: 'ST', name: 'STM32F103CB', core: 'Cortex-M3', flashKB: 128, ramKB: 20 },
+  { manufacturer: 'ST', name: 'STM32F103RC', core: 'Cortex-M3', flashKB: 256, ramKB: 48 },
+  { manufacturer: 'ST', name: 'STM32F103ZE', core: 'Cortex-M3', flashKB: 512, ramKB: 64 },
+  { manufacturer: 'ST', name: 'STM32F401CC', core: 'Cortex-M4', flashKB: 256, ramKB: 64 },
+  { manufacturer: 'ST', name: 'STM32F407VG', core: 'Cortex-M4', flashKB: 1024, ramKB: 128 },
+  { manufacturer: 'ST', name: 'STM32F407ZG', core: 'Cortex-M4', flashKB: 1024, ramKB: 128 },
+  { manufacturer: 'ST', name: 'STM32F411CE', core: 'Cortex-M4', flashKB: 512, ramKB: 128 },
+  { manufacturer: 'ST', name: 'STM32F429IG', core: 'Cortex-M4', flashKB: 1024, ramKB: 192 },
+  { manufacturer: 'ST', name: 'STM32G070RB', core: 'Cortex-M0+', flashKB: 128, ramKB: 36 },
+  { manufacturer: 'ST', name: 'STM32G431CB', core: 'Cortex-M4', flashKB: 128, ramKB: 32 },
+  { manufacturer: 'ST', name: 'STM32G474RE', core: 'Cortex-M4', flashKB: 512, ramKB: 128 },
+  { manufacturer: 'ST', name: 'STM32H743VI', core: 'Cortex-M7', flashKB: 2048, ramKB: 512 },
+  { manufacturer: 'ST', name: 'STM32H750VB', core: 'Cortex-M7', flashKB: 128, ramKB: 512 },
+  { manufacturer: 'ST', name: 'STM32L476RG', core: 'Cortex-M4', flashKB: 1024, ramKB: 96 },
+  { manufacturer: 'ST', name: 'STM32U575VI', core: 'Cortex-M33', flashKB: 2048, ramKB: 768 },
+  { manufacturer: 'GigaDevice', name: 'GD32F103C8', core: 'Cortex-M3', flashKB: 64, ramKB: 20 },
+  { manufacturer: 'GigaDevice', name: 'GD32F303RC', core: 'Cortex-M4', flashKB: 256, ramKB: 48 },
+  { manufacturer: 'GigaDevice', name: 'GD32F407VG', core: 'Cortex-M4', flashKB: 1024, ramKB: 192 },
+  { manufacturer: 'ArteryTek', name: 'AT32F403ACGT7', core: 'Cortex-M4', flashKB: 1024, ramKB: 96 },
+  { manufacturer: 'Geehy', name: 'APM32F103CB', core: 'Cortex-M3', flashKB: 128, ramKB: 20 },
+  { manufacturer: 'Nordic Semi', name: 'nRF52832_xxAA', core: 'Cortex-M4', flashKB: 512, ramKB: 64 },
+  { manufacturer: 'Nordic Semi', name: 'nRF52840_xxAA', core: 'Cortex-M4', flashKB: 1024, ramKB: 256 },
+  { manufacturer: 'NXP', name: 'MIMXRT1062xxx6A', core: 'Cortex-M7', flashKB: 0, ramKB: 1024 },
+  { manufacturer: 'Raspberry Pi', name: 'RP2040_M0_0', core: 'Cortex-M0+', flashKB: 2048, ramKB: 264 },
+];
+let jdevSelected = null;
+let jdevRowsData = [];
+let jdevSelectedIdx = -1;
+let jdevReqSeq = 0;
+let jdevDebounce = 0;
+let jdevFacetsLoaded = false;
+
 const type = () => $('ch-type').value;
 const fieldGroup = () => (type() === 'jlinkRtt' ? `rtt-${$('ch-rtt-mode').value}` : type());
 
@@ -212,13 +248,12 @@ function syncCanFormConstraints() {
 
   const isNative = drv === 'native';
   for (const o of stdSel.children) {
-    if (o.value === 'nonIso') o.disabled = isNative;
+    if (o.value === 'nonIso') o.disabled = false;
   }
   for (const o of workSel.children) {
     if (o.value === 'listenOnly') o.disabled = isNative;
   }
   if (isNative) {
-    if (stdSel.value === 'nonIso') stdSel.value = 'iso';
     if (workSel.value === 'listenOnly') workSel.value = 'normal';
   }
   const isCanFd = protoSel.value === 'canfd';
@@ -269,7 +304,7 @@ function renderCanSubSection() {
     id: 'ch-can-sub-std',
     value: sub.canfdStandard,
     onchange: () => saveCurrentCanSubFromDom(),
-  }, option('iso', 'ISO CANFD', sub.canfdStandard === 'iso'), option('nonIso', 'Non-ISO（需 zlgcan）', sub.canfdStandard === 'nonIso'));
+  }, option('iso', 'ISO CANFD', sub.canfdStandard === 'iso'), option('nonIso', 'Non-ISO CANFD', sub.canfdStandard === 'nonIso'));
 
   const workSel = el('select', {
     id: 'ch-can-sub-work',
@@ -580,7 +615,6 @@ function collect(t) {
       const src = canDraft.channels[i] || defaultCanSubChannel(true);
       const prefix = `settings.channels[${i}]`;
       if (driverMode === 'native') {
-        if (src.canfdStandard === 'nonIso') throw { field: `${prefix}.canfdStandard`, error: `CAN${i}：原生串口协议模式不支持 Non-ISO CANFD` };
         if (src.workMode === 'listenOnly') throw { field: `${prefix}.workMode`, error: `CAN${i}：原生串口协议模式不支持只听模式` };
       }
       if (src.customBaud && i === 3) {
@@ -899,9 +933,250 @@ export function openChannelDialog(opts = {}) {
   }
 }
 
+// ---- J-Link 目标芯片选择器（仿官方 Target Device Settings，直接查询本机 JLink_x64.dll） ----
+function fmtMemKb(kb) {
+  if (!kb) return '—';
+  if (kb >= 1024 && kb % 1024 === 0) return `${kb / 1024} MB`;
+  return `${kb} KB`;
+}
+
+function renderJdevQuickChips(availableManus) {
+  const box = $('jdev-quick-manus');
+  if (!box) return;
+  const cur = $('jdev-manu')?.value || '';
+  const has = new Set(availableManus || []);
+  const list = ['', ...JDEV_QUICK_MANUS.filter((m) => !availableManus?.length || has.has(m))];
+  box.replaceChildren(...list.map((m) => el('button', {
+    type: 'button',
+    class: `jdev-chip${cur === m ? ' active' : ''}`,
+    'aria-pressed': String(cur === m),
+    onclick: () => {
+      if ($('jdev-manu')) $('jdev-manu').value = m;
+      syncJdevChipActive();
+      queryJLinkDeviceCatalog();
+    },
+  }, m || '全部厂商')));
+}
+
+function syncJdevChipActive() {
+  const box = $('jdev-quick-manus');
+  if (!box) return;
+  const cur = $('jdev-manu')?.value || '';
+  for (const btn of box.children) {
+    const label = btn.textContent === '全部厂商' ? '' : btn.textContent;
+    const on = label === cur;
+    btn.classList.toggle('active', on);
+    btn.setAttribute('aria-pressed', String(on));
+  }
+}
+
+function setJdevSelection(idx) {
+  const tbody = $('jdev-rows');
+  if (idx < 0 || idx >= jdevRowsData.length) {
+    jdevSelectedIdx = -1;
+    jdevSelected = null;
+  } else {
+    jdevSelectedIdx = idx;
+    jdevSelected = jdevRowsData[idx];
+  }
+  if (tbody) {
+    for (let i = 0; i < tbody.children.length; i++) {
+      const tr = tbody.children[i];
+      const on = i === jdevSelectedIdx;
+      tr.classList.toggle('selected', on);
+      tr.setAttribute('aria-selected', String(on));
+      if (on && typeof tr.scrollIntoView === 'function') tr.scrollIntoView({ block: 'nearest' });
+    }
+  }
+  const okBtn = $('jdev-ok');
+  if (okBtn) okBtn.disabled = !jdevSelected;
+  const info = $('jdev-selected-info');
+  if (info) {
+    if (jdevSelected) {
+      info.hidden = false;
+      info.textContent = `已选：${jdevSelected.manufacturer} · ${jdevSelected.name} · ${jdevSelected.core} · Flash ${fmtMemKb(jdevSelected.flashKB)} · RAM ${fmtMemKb(jdevSelected.ramKB)}`;
+    } else {
+      info.hidden = true;
+      info.textContent = '';
+    }
+  }
+}
+
+function applyJdevSelection() {
+  if (!jdevSelected) return;
+  const input = $('ch-rtt-device');
+  if (input) {
+    input.value = jdevSelected.name;
+    input.removeAttribute('aria-invalid');
+  }
+  clearError();
+  closeDialog($('dlg-jlink-device'));
+  if (input && typeof input.focus === 'function') input.focus();
+}
+
+function renderJdevTable(devices) {
+  const tbody = $('jdev-rows');
+  const empty = $('jdev-empty');
+  if (!tbody) return;
+  jdevRowsData = Array.isArray(devices) ? devices : [];
+  if (empty) empty.hidden = jdevRowsData.length > 0;
+
+  const curInput = ($('ch-rtt-device')?.value || '').trim().toUpperCase();
+  let matchIdx = -1;
+  const rows = jdevRowsData.map((d, idx) => {
+    if (matchIdx < 0 && curInput && d.name.toUpperCase() === curInput) matchIdx = idx;
+    return el('tr', {
+      role: 'option',
+      'aria-selected': 'false',
+      onclick: () => setJdevSelection(idx),
+      ondblclick: () => { setJdevSelection(idx); applyJdevSelection(); },
+    },
+    el('td', { text: d.manufacturer }),
+    el('td', { class: 'mono', text: d.name }),
+    el('td', { class: 'mono', text: d.core }),
+    el('td', { class: 'num mono', text: fmtMemKb(d.flashKB) }),
+    el('td', { class: 'num mono', text: fmtMemKb(d.ramKB) }));
+  });
+  tbody.replaceChildren(...rows);
+  if (matchIdx >= 0) setJdevSelection(matchIdx);
+  else if (jdevRowsData.length === 1) setJdevSelection(0);
+  else setJdevSelection(-1);
+}
+
+function applyJdevCatalogResponse(data) {
+  if (!jdevFacetsLoaded) {
+    jdevFacetsLoaded = true;
+    const manuSel = $('jdev-manu');
+    if (manuSel && Array.isArray(data.manufacturers)) {
+      const keep = manuSel.value;
+      manuSel.replaceChildren(option('', '全部厂商'), ...data.manufacturers.map((m) => option(m, m)));
+      manuSel.value = keep;
+    }
+    const coreSel = $('jdev-core');
+    if (coreSel && Array.isArray(data.cores)) {
+      const keep = coreSel.value;
+      coreSel.replaceChildren(option('', '全部内核'), ...data.cores.map((c) => option(c, c)));
+      coreSel.value = keep;
+    }
+    renderJdevQuickChips(data.manufacturers);
+  }
+  const srcNode = $('jdev-source');
+  if (srcNode) {
+    if (data.source === 'jlink_dll') {
+      srcNode.textContent = `J-Link 官方芯片库 · ${Number(data.total || 0).toLocaleString('zh-CN')} 款`;
+    } else if (data.source === 'client_fallback') {
+      srcNode.textContent = `内置常用芯片 · ${Number(data.total || 0)} 款（重启新版程序可载入 J-Link 全量库）`;
+    } else {
+      srcNode.textContent = `内置常用芯片库 · ${Number(data.total || 0)} 款（未检测到 JLink_x64.dll）`;
+    }
+  }
+  renderJdevTable(data.devices || []);
+  const status = $('jdev-status');
+  if (status) {
+    const shown = (data.devices || []).length;
+    const matched = Number(data.matched || 0);
+    const total = Number(data.total || 0);
+    status.textContent = matched > shown
+      ? `显示前 ${shown} 款 / 共匹配 ${matched.toLocaleString('zh-CN')} 款（总库 ${total.toLocaleString('zh-CN')} 款），输入更多字符可精确缩小`
+      : `匹配 ${matched.toLocaleString('zh-CN')} 款（总库 ${total.toLocaleString('zh-CN')} 款）`;
+  }
+}
+
+function queryClientFallbackCatalog(manu, core, query) {
+  const toks = query.toLowerCase().split(/\s+/).filter(Boolean);
+  const matched = JDEV_CLIENT_FALLBACK.filter((d) => {
+    if (manu && d.manufacturer !== manu) return false;
+    if (core && d.core !== core) return false;
+    if (!toks.length) return true;
+    const hay = `${d.manufacturer} ${d.name} ${d.core}`.toLowerCase();
+    return toks.every((t) => hay.includes(t));
+  });
+  return {
+    source: 'client_fallback',
+    total: JDEV_CLIENT_FALLBACK.length,
+    matched: matched.length,
+    manufacturers: [...new Set(JDEV_CLIENT_FALLBACK.map((d) => d.manufacturer))].sort(),
+    cores: [...new Set(JDEV_CLIENT_FALLBACK.map((d) => d.core))].sort(),
+    devices: matched,
+  };
+}
+
+async function queryJLinkDeviceCatalog() {
+  const seq = ++jdevReqSeq;
+  const status = $('jdev-status');
+  const manu = $('jdev-manu')?.value || '';
+  const core = $('jdev-core')?.value || '';
+  const query = ($('jdev-query')?.value || '').trim();
+  if (status) status.textContent = '正在检索芯片库…';
+  try {
+    const { data } = await api('POST', '/jlink-devices/search', {
+      manufacturer: manu,
+      core,
+      query,
+      limit: 300,
+    });
+    if (seq !== jdevReqSeq) return;
+    applyJdevCatalogResponse(data);
+  } catch (e) {
+    if (seq !== jdevReqSeq) return;
+    if (e && e.status === 404) {
+      applyJdevCatalogResponse(queryClientFallbackCatalog(manu, core, query));
+      return;
+    }
+    if (status) status.textContent = `✕ 加载失败：${errorText(e)}`;
+    renderJdevTable([]);
+  }
+}
+
+function openJLinkDevicePicker() {
+  const dlg = $('dlg-jlink-device');
+  if (!dlg) return;
+  const curVal = ($('ch-rtt-device')?.value || '').trim();
+  if ($('jdev-query')) $('jdev-query').value = curVal;
+  if (curVal) {
+    if ($('jdev-manu')) $('jdev-manu').value = '';
+    if ($('jdev-core')) $('jdev-core').value = '';
+    syncJdevChipActive();
+  }
+  openDialog(dlg, $('ch-rtt-pick-device'));
+  queryJLinkDeviceCatalog();
+  if ($('jdev-query')) {
+    $('jdev-query').focus();
+    if (typeof $('jdev-query').select === 'function') $('jdev-query').select();
+  }
+}
+
+function initJLinkDevicePicker() {
+  const dlg = $('dlg-jlink-device');
+  if (!dlg) return;
+  $('ch-rtt-pick-device')?.addEventListener('click', openJLinkDevicePicker);
+  $('jdev-close')?.addEventListener('click', () => closeDialog(dlg));
+  $('jdev-cancel')?.addEventListener('click', () => closeDialog(dlg));
+  $('jdev-ok')?.addEventListener('click', applyJdevSelection);
+  $('jdev-manu')?.addEventListener('change', () => { syncJdevChipActive(); queryJLinkDeviceCatalog(); });
+  $('jdev-core')?.addEventListener('change', () => queryJLinkDeviceCatalog());
+  $('jdev-query')?.addEventListener('input', () => {
+    clearTimeout(jdevDebounce);
+    jdevDebounce = setTimeout(queryJLinkDeviceCatalog, 90);
+  });
+  dlg.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (jdevRowsData.length) setJdevSelection(Math.min(jdevRowsData.length - 1, jdevSelectedIdx + 1));
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (jdevRowsData.length) setJdevSelection(Math.max(0, jdevSelectedIdx <= 0 ? 0 : jdevSelectedIdx - 1));
+    } else if (e.key === 'Enter' && jdevSelected) {
+      e.preventDefault();
+      applyJdevSelection();
+    }
+  });
+}
+
 export function initChannelDialog() {
   populateCanDeviceTypeSelect();
   buildTypeGrid();
+  initJLinkDevicePicker();
   $('form-channel').addEventListener('submit', submit);
   $('ch-type').addEventListener('change', () => {
     showType();

@@ -85,7 +85,7 @@
   <section class="picker channel-bar sub" aria-labelledby="picker-title">
     <div class="sub-hd">
       <div class="sub-brand-title">LinkScope</div>
-      <p>嵌入式调试助手 · <span id="side-version">v0.9.0</span></p>
+      <p>嵌入式调试助手 · <span id="side-version">v0.9.2</span></p>
     </div>
     <div class="picker-head sub-sec">
       <h2 id="picker-title">通道</h2>
@@ -659,18 +659,17 @@
     </div>
   </section>
 
-  <!-- 实时波形示波器视图 (VOFA+ 兼容) -->
+  <!-- 实时波形示波器视图 (VOFA+ 风格交互) -->
   <section id="view-waveform" class="view view-waveform" aria-labelledby="h-waveform" hidden>
     <div class="view-head sr-only">
       <h2 id="h-waveform" class="view-title" tabindex="-1">实时波形</h2>
     </div>
     <div class="panel wf-card">
       <div class="toolbar wf-tools" data-keep>
-        <label class="fld-inline">通道 <select id="wf-channel" class="compact-sel" aria-label="波形监听通道"><option value="">跟随当前通道</option></select></label>
         <label class="fld-inline">协议 <select id="wf-proto" class="compact-sel" aria-label="波形协议引擎">
-          <option value="firewater" selected>FireWater (文本 CSV/KV)</option>
-          <option value="justfloat">JustFloat (float32 LE)</option>
-          <option value="custom">CustomFrame (自定义 Hex)</option>
+          <option value="firewater" selected>FireWater</option>
+          <option value="justfloat">JustFloat</option>
+          <option value="custom">自定义帧</option>
         </select></label>
         <label class="fld-inline">窗口 <select id="wf-window" class="compact-sel" aria-label="时间窗口点数">
           <option value="200">200 点</option>
@@ -678,6 +677,18 @@
           <option value="1000">1000 点</option>
           <option value="2000">2000 点</option>
           <option value="5000">5000 点</option>
+          <option value="10000">10000 点</option>
+          <option value="50000">50000 点</option>
+        </select></label>
+        <label class="fld-inline">缓冲 <select id="wf-capacity" class="compact-sel" aria-label="单通道缓冲区上限">
+          <option value="5000">5k/ch</option>
+          <option value="20000">20k/ch</option>
+          <option value="50000" selected>50k/ch</option>
+          <option value="100000">100k/ch</option>
+        </select></label>
+        <label class="fld-inline">横轴 <select id="wf-xmode" class="compact-sel" aria-label="横轴刻度模式">
+          <option value="time" selected>时间 ms</option>
+          <option value="index">序号 #</option>
         </select></label>
         <label class="fld-inline"><input id="wf-autoscale" type="checkbox" checked>Y轴自动</label>
         <div id="wf-yrange" class="wf-yrange" hidden>
@@ -687,8 +698,8 @@
           <p id="wf-range-error" class="field-error" role="status" aria-live="polite" hidden></p>
         </div>
         <span class="spacer"></span>
-        <span id="wf-status" class="wf-status mono">未选择通道 · 0 通道 · 0 / 5000 点</span>
         <div class="toolbar-actions">
+          <button type="button" id="wf-cursor-btn" class="small pill-toggle" aria-pressed="false" title="开启可拖拽的双竖线标尺 V1/V2，测量 Δt、频率、点数差与各通道 ΔY">双竖线游标</button>
           <button type="button" id="wf-pause" class="small btn-plain" aria-pressed="false">暂停</button>
           <button type="button" id="wf-clear" class="small btn-plain">清空</button>
           <button type="button" id="wf-export" class="small btn-plain">导出 CSV</button>
@@ -712,26 +723,86 @@
         <p id="wf-cf-error" class="field-error" role="status" aria-live="polite" hidden></p>
       </div>
       <div class="wf-body">
-        <div class="wf-canvas-wrap">
-          <canvas id="wf-canvas" class="wf-canvas" aria-label="实时波形示波器画布"></canvas>
+        <div class="wf-main-col">
+          <div id="wf-cursor-panel" class="wf-cursor-bar" hidden>
+            <span class="wf-cursor-badge v1">V1</span>
+            <span class="wf-cursor-badge v2">V2</span>
+            <span id="wf-cursor-summary" class="wf-cursor-summary mono">等待数据以放置 V1 / V2 测量竖线…</span>
+            <span class="spacer"></span>
+            <button type="button" id="wf-cursor-center" class="small btn-plain">归中标尺</button>
+            <button type="button" id="wf-cursor-close" class="small btn-plain">关闭游标</button>
+          </div>
+          <div class="wf-canvas-wrap">
+            <canvas id="wf-canvas" class="wf-canvas" aria-label="实时波形示波器画布"></canvas>
+          </div>
+          <!-- VOFA+ 风格时间轴回放滑块与 Auto 控制条 -->
+          <div class="wf-timeline-bar" aria-label="波形时间轴与历史回放">
+            <button type="button" id="wf-scrub-clear" class="wf-ico-btn" title="清空波形缓冲" aria-label="清空波形缓冲">
+              <svg class="svg-ico" aria-hidden="true" viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+            </button>
+            <span id="wf-buf-stat" class="wf-tl-stat mono" title="已采样点数 / 单通道缓冲区上限">0 / 50000</span>
+            <span class="wf-tl-sep" aria-hidden="true">|</span>
+            <span id="wf-win-badge" class="wf-tl-win mono" title="当前画布显示点数">500 点</span>
+            <span id="wf-div-stat" class="wf-tl-div mono" title="X/Y 每格刻度与估算采样率">—</span>
+            <div id="wf-scrub-track" class="wf-scrub-track" title="拖动滑块回看历史，拖动左右边缘缩放窗口，滚轮或点击轨道快速定位">
+              <div id="wf-scrub-fill" class="wf-scrub-fill" aria-hidden="true"></div>
+              <div id="wf-scrub-thumb" class="wf-scrub-thumb is-live">
+                <span id="wf-scrub-l" class="wf-scrub-handle left" aria-hidden="true"></span>
+                <span class="wf-scrub-grip" aria-hidden="true"></span>
+                <span id="wf-scrub-r" class="wf-scrub-handle right" aria-hidden="true"></span>
+              </div>
+            </div>
+            <span id="wf-live-pill" class="wf-live-pill mono is-live">LIVE</span>
+            <button type="button" id="wf-auto-btn" class="small wf-auto-btn active" aria-pressed="true" title="一键恢复 Y 轴自动缩放并回到实时最新数据（等同双击画布）">Auto</button>
+          </div>
+          <span id="wf-status" class="wf-status sr-only" aria-live="polite">未选择通道 · 0 通道 · 0 / 50000 点</span>
         </div>
-        <aside class="wf-side" aria-label="波形通道图例">
+        <aside class="wf-side" aria-label="数据、通道参数与快捷调参">
           <div class="wf-side-hd">
-            <span>通道读数</span>
-            <span class="hint">点击显隐</span>
+            <span class="wf-side-title">数据</span>
+            <span id="wf-ch-count" class="pill mono">0 通道</span>
+          </div>
+          <div class="wf-side-ctrl">
+            <span class="wf-dec-lbl">小数位</span>
+            <div class="wf-stepper" role="group" aria-label="全局小数位数">
+              <button type="button" id="wf-dec-minus" class="wf-step-btn" aria-label="减少小数位数">−</button>
+              <span id="wf-decimals" class="wf-step-val mono">4</span>
+              <button type="button" id="wf-dec-plus" class="wf-step-btn" aria-label="增加小数位数">+</button>
+            </div>
+            <button type="button" id="wf-reset-ch" class="small btn-plain wf-reset-all-btn" title="还原所有通道的名称、配色、显隐、增益/偏置和小数位">重置设置</button>
           </div>
           <ul id="wf-legend" class="wf-legend"></ul>
-          <p id="wf-legend-empty" class="empty-line wf-empty">暂无通道数据，滚轮可缩放时间轴、拖拽可平移回看。</p>
+          <p id="wf-legend-empty" class="empty-line wf-empty">暂无通道数据。滚轮缩放时间轴、鼠标放右侧 Y 轴上可单独缩放/拖拽纵轴，Alt+点击眼睛可独显单路。</p>
+          <!-- 停靠在右侧栏底部的快捷调参面板（不占画布高度） -->
+          <div class="wf-side-tune">
+            <div class="wf-tune-head">
+              <span class="wf-tune-tag">快捷调参</span>
+              <span id="wf-tx-target-brief" class="wf-tune-brief mono" title="监听设置不改变发送目标">未选通道</span>
+              <button type="button" id="wf-tune-toggle" class="wf-tune-fold" aria-expanded="true" aria-controls="wf-tune-body" title="收起或展开快捷调参面板">收起 ▾</button>
+            </div>
+            <div id="wf-tune-body" class="wf-tune-body">
+              <div class="wf-tune-opts">
+                <select id="wf-tx-enc" class="compact-sel" aria-label="快捷调参编码">
+                  <option value="text" selected>文本</option>
+                  <option value="hex">Hex</option>
+                </select>
+                <select id="wf-tx-nl" class="compact-sel" aria-label="调参追加换行" title="与终端发送栏换行设置同步">
+                  <option value="">无换行</option>
+                  <option value="lf">LF \n</option>
+                  <option value="crlf">CRLF \r\n</option>
+                  <option value="cr">CR \r</option>
+                </select>
+              </div>
+              <div class="wf-tune-input-row">
+                <input id="wf-tx-data" type="text" class="wf-tx-input mono" spellcheck="false" autocomplete="off" placeholder="输入指令，如 amp=220">
+                <button type="button" id="wf-tx-send" class="primary small">发送</button>
+              </div>
+              <div id="wf-quick-slots" class="wf-quick-slots"></div>
+              <p id="wf-tx-note" class="wf-tx-note mono" aria-live="polite"></p>
+              <p id="wf-tx-target" class="wf-tx-target hint" aria-live="polite"></p>
+            </div>
+          </div>
         </aside>
-      </div>
-      <div class="wf-tune-bar">
-        <span class="wf-tune-tag">快捷调参</span>
-        <select id="wf-tx-enc" class="compact-sel" aria-label="快捷调参编码"><option value="hex">Hex</option><option value="text">文本</option></select>
-        <input id="wf-tx-data" type="text" class="wf-tx-input mono" spellcheck="false" autocomplete="off" placeholder="输入指令直接下发，例如 kp=1.2 或 AA 55 C9 01 01">
-        <button type="button" id="wf-tx-send" class="primary small">发送</button>
-        <span id="wf-tx-note" class="wf-tx-note mono" aria-live="polite"></span>
-        <p id="wf-tx-target" class="hint" aria-live="polite"></p>
-        <div id="wf-quick-slots" class="wf-quick-slots"></div>
       </div>
     </div>
   </section>
@@ -1066,9 +1137,12 @@
             <span id="ch-rtt-mode-hint" class="hint">运行已集成 SEGGER RTT 的固件；自动过滤 SEGGER 启动横幅，支持通道 0 双向 UTF-8/Hex 实时收发。</span>
           </div>
           <div id="ch-rtt-usb" class="form-grid cfg-grid wide">
-            <div class="fld">
+            <div class="fld wide">
               <label for="ch-rtt-device" class="fl">目标芯片型号</label>
-              <input id="ch-rtt-device" class="mono" list="dl-rtt-devices" maxlength="128" autocomplete="off" spellcheck="false" placeholder="例如 STM32F407VG">
+              <div class="with-btn">
+                <input id="ch-rtt-device" class="mono" list="dl-rtt-devices" maxlength="128" autocomplete="off" spellcheck="false" placeholder="例如 STM32F103C8（点击右侧按钮从 J-Link 芯片库选择）">
+                <button type="button" id="ch-rtt-pick-device" class="btn-plain" title="打开类似 J-Link 官方的目标芯片选择器">选择芯片…</button>
+              </div>
               <datalist id="dl-rtt-devices">
                 <option value="STM32F103C8"></option>
                 <option value="STM32F407VG"></option>
@@ -1108,12 +1182,12 @@
               <input id="ch-rtt-serial" class="mono" inputmode="numeric" maxlength="10" autocomplete="off" placeholder="多探针时填写">
             </div>
             <div class="fld">
-              <label for="ch-rtt-addr" class="fl">控制块地址 / 搜索范围（可选）</label>
-              <input id="ch-rtt-addr" class="mono" maxlength="32" autocomplete="off" spellcheck="false" placeholder="留空自动搜索，如 0x20000400">
-            </div>
-            <div class="fld">
               <label for="ch-rtt-usb-timeout" class="fl">连接超时（毫秒）</label>
               <input id="ch-rtt-usb-timeout" class="mono" inputmode="numeric" autocomplete="off">
+            </div>
+            <div class="fld wide">
+              <label for="ch-rtt-addr" class="fl">控制块地址 / 搜索范围（可选）</label>
+              <input id="ch-rtt-addr" class="mono" maxlength="32" autocomplete="off" spellcheck="false" placeholder="留空自动搜索，如 0x20000400 或 0x24000000 0x80000">
             </div>
             <p class="hint wide">直连使用本机已安装的 SEGGER J-Link 软件包；若控制块位于 DTCM/AXI SRAM 可填地址或范围（如 0x24000000 0x80000）。若 IDE 已占用探针，请切换“接入已有 RTT 服务”。</p>
           </div>
@@ -1198,7 +1272,7 @@
             <label for="ch-can-driver" class="fl">驱动模式</label>
             <select id="ch-can-driver">
               <option value="native">原生串口协议（免 DLL，推荐）</option>
-              <option value="zlgcan">zlgcan 64 位 DLL（支持 Non-ISO / 只听）</option>
+              <option value="zlgcan">zlgcan 64 位 DLL（支持只听模式）</option>
             </select>
           </div>
           <div class="fld">
@@ -1309,7 +1383,7 @@
         </div>
         <div class="fld">
           <label for="can-sc-std" class="fl">CANFD 标准</label>
-          <select id="can-sc-std"><option value="iso">ISO CANFD</option><option value="nonIso">Non-ISO（需 zlgcan）</option></select>
+          <select id="can-sc-std"><option value="iso">ISO CANFD</option><option value="nonIso">Non-ISO CANFD</option></select>
         </div>
         <div class="fld">
           <label for="can-sc-work" class="fl">工作模式</label>
@@ -1591,6 +1665,65 @@
       <button type="submit" id="can-det-start" class="primary sheet-primary">开始识别</button>
     </div>
   </form>
+</dialog>
+
+<!-- J-Link 目标芯片选择器弹窗（仿官方 Target Device Settings） -->
+<dialog id="dlg-jlink-device" class="dlg jdev-modal" aria-labelledby="jdev-title">
+  <div class="sheet-hd jdev-hd">
+    <div class="jdev-hd-row">
+      <h2 id="jdev-title">选择目标芯片</h2>
+      <span id="jdev-source" class="pill mono">正在加载芯片库…</span>
+    </div>
+    <p class="sheet-sub">支持按厂商、芯片型号关键字（多词空格）与内核快速筛选，双击行或按 Enter 直接填入</p>
+    <button type="button" id="jdev-close" class="ibtn sheet-x" aria-label="关闭">
+      <svg class="svg-ico" aria-hidden="true" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+    </button>
+  </div>
+  <div class="jdev-body">
+    <div id="jdev-quick-manus" class="jdev-chips" role="group" aria-label="常用芯片厂商快捷筛选"></div>
+    <div class="jdev-table-wrap">
+      <table class="jdev-table" aria-label="J-Link 支持的目标芯片列表">
+        <thead>
+          <tr class="jdev-col-head">
+            <th scope="col" class="jdev-col-manu">厂商 Manufacturer</th>
+            <th scope="col" class="jdev-col-dev">芯片型号 Device</th>
+            <th scope="col" class="jdev-col-core">内核 Core</th>
+            <th scope="col" class="num jdev-col-mem">Flash</th>
+            <th scope="col" class="num jdev-col-mem">RAM</th>
+          </tr>
+          <tr class="jdev-filter-row">
+            <th>
+              <select id="jdev-manu" class="compact-sel jdev-filter-ctl" aria-label="按厂商筛选">
+                <option value="">全部厂商</option>
+              </select>
+            </th>
+            <th>
+              <input id="jdev-query" type="search" class="mono jdev-filter-ctl" autocomplete="off" spellcheck="false" placeholder="筛选型号，如 F103C8 / F411 / H743" aria-label="按芯片型号筛选">
+            </th>
+            <th>
+              <select id="jdev-core" class="compact-sel jdev-filter-ctl" aria-label="按内核筛选">
+                <option value="">全部内核</option>
+              </select>
+            </th>
+            <th class="num hint">KB</th>
+            <th class="num hint">KB</th>
+          </tr>
+        </thead>
+        <tbody id="jdev-rows"></tbody>
+      </table>
+      <p id="jdev-empty" class="empty-line pad-empty" hidden>未匹配到符合条件的芯片型号，请调整厂商、内核或搜索关键词。</p>
+    </div>
+  </div>
+  <div class="modal-ft jdev-ft">
+    <div class="jdev-ft-info">
+      <span id="jdev-status" class="hint mono">0 / 0</span>
+      <span id="jdev-selected-info" class="jdev-sel-badge mono" hidden></span>
+    </div>
+    <div class="jdev-ft-actions">
+      <button type="button" id="jdev-cancel" class="btn-plain">取消</button>
+      <button type="button" id="jdev-ok" class="primary" disabled>确定</button>
+    </div>
+  </div>
 </dialog>
 
 <!-- 顶部轻量 Toast 提示 -->
