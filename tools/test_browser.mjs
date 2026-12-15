@@ -7,6 +7,7 @@
 //   [--server <edt_dev_server.exe>] [--report-dir <directory>]
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { once } from 'node:events';
 import net from 'node:net';
@@ -22,13 +23,50 @@ for (let i = 2; i < process.argv.length; i += 2) {
   assert.ok(process.argv[i + 1], `Missing value: ${key}`);
   args.set(key, process.argv[i + 1]);
 }
-const modulePath = args.get('--playwright') || process.env.EDT_PLAYWRIGHT_MODULE;
-const browserPath = args.get('--browser') || process.env.EDT_BROWSER_EXE;
-assert.ok(modulePath && browserPath, 'Set --playwright and --browser (or EDT_PLAYWRIGHT_MODULE and EDT_BROWSER_EXE). No dependencies are downloaded.');
-const { chromium } = await import(pathToFileURL(path.resolve(modulePath)).href);
-const output = path.resolve(args.get('--report-dir') || path.join(root, 'build-native', 'browser-verification'));
-const webRoot = path.resolve(args.get('--web-root') || path.join(root, 'build-native', 'web'));
-const serverPath = path.resolve(args.get('--server') || path.join(root, 'build-native', 'edt_dev_server.exe'));
+function firstExisting(candidates) {
+  return candidates.find((p) => p && existsSync(p)) || '';
+}
+function detectBrowser() {
+  const pf = process.env.ProgramFiles || 'C:\\Program Files';
+  const pfx86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+  const localApp = process.env.LOCALAPPDATA || '';
+  return firstExisting([
+    path.join(pf, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+    path.join(pfx86, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+    localApp && path.join(localApp, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+    path.join(pfx86, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+    path.join(pf, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+  ]);
+}
+function detectBuildDir() {
+  const serverCandidate = firstExisting([
+    path.join(root, 'build', 'Release', 'edt_dev_server.exe'),
+    path.join(root, 'build', 'edt_dev_server.exe'),
+    path.join(root, 'build-release', 'edt_dev_server.exe'),
+    path.join(root, 'build-native', 'edt_dev_server.exe'),
+  ]);
+  return serverCandidate ? path.dirname(serverCandidate) : path.join(root, 'build');
+}
+async function loadChromium(moduleOverride) {
+  if (moduleOverride) {
+    return (await import(pathToFileURL(path.resolve(moduleOverride)).href)).chromium;
+  }
+  for (const pkg of ['playwright-core', 'playwright']) {
+    try {
+      const mod = await import(pkg);
+      if (mod?.chromium) return mod.chromium;
+    } catch {}
+  }
+  assert.fail('Set --playwright (or EDT_PLAYWRIGHT_MODULE) or install playwright-core. No dependencies are downloaded.');
+}
+const modulePath = args.get('--playwright') || process.env.EDT_PLAYWRIGHT_MODULE || '';
+const browserPath = args.get('--browser') || process.env.EDT_BROWSER_EXE || detectBrowser();
+assert.ok(browserPath && existsSync(browserPath), 'Set --browser (or EDT_BROWSER_EXE) to Chrome/Edge executable.');
+const chromium = await loadChromium(modulePath);
+const detectedBuildDir = detectBuildDir();
+const output = path.resolve(args.get('--report-dir') || path.join(root, 'build', 'browser-verification'));
+const webRoot = path.resolve(args.get('--web-root') || firstExisting([path.join(detectedBuildDir, 'web'), path.join(root, 'web')]) || path.join(root, 'web'));
+const serverPath = path.resolve(args.get('--server') || path.join(detectedBuildDir, 'edt_dev_server.exe'));
 await mkdir(output, { recursive: true });
 const projectFile = path.join(output, 'browser-project.json');
 const steps = [];
