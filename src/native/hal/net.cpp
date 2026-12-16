@@ -178,6 +178,8 @@ bool setNonBlocking(SOCKET s) {
 void setNoDelay(SOCKET s) {
   BOOL on = TRUE;
   setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&on), sizeof on);
+  int rcvBuf = 256 * 1024;
+  setsockopt(s, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&rcvBuf), sizeof rcvBuf);
 }
 
 // select() on one socket for up to `timeoutUs`. Returns >0 ready, 0 timeout, SOCKET_ERROR.
@@ -611,38 +613,103 @@ std::optional<Error> TcpClientTransport::connectOne(const SockAddr& a, const std
 }
 
 void TcpClientTransport::ioLoop(const std::shared_ptr<Shared>& sh) {
+  constexpr int64_t kCoalesceWindowUs = 5'000;   // 5 ms max micro-batching during sustained streaming
+  constexpr size_t kCoalesceBytes = 16 * 1024;   // flush early once 16 KiB accumulated
+  constexpr int64_t kBurstProbeUs = 25'000;      // >= 6 reads within 25 ms activates streaming coalescing
+  constexpr int kBurstReadThreshold = 6;
+
   std::vector<uint8_t> buf(kTcpRecvBuffer);
   const SOCKET s = sh->sock.get();
   int64_t lastTickUs = nowUs();
+  int64_t probeStartUs = lastTickUs;
+  int probeReads = 0;
+  bool burstMode = false;
+  size_t pending = 0;
+  int64_t pendingStartUs = 0;
   bool orderly = false;
   std::optional<Error> end;
+
+  const auto flushPending = [&](int64_t t) {
+    if (pending == 0) return;
+    const size_t nbytes = pending;
+    pending = 0;
+    sh->gate.call([&](Sink& k) { k.onReceive(RxInfo{}, buf.data(), nbytes, t); });
+  };
+
   while (!sh->life.stop.load()) {
+    int64_t waitUs = int64_t{kSliceMs} * 1000;
+    if (pending > 0) {
+      const int64_t elapsed = nowUs() - pendingStartUs;
+      if (elapsed >= kCoalesceWindowUs) {
+        flushPending(nowUs());
+        maybeTick(sh->gate, lastTickUs);
+        continue;
+      }
+      waitUs = std::min<int64_t>(waitUs, kCoalesceWindowUs - elapsed);
+    }
     fd_set rd;
     FD_ZERO(&rd);
     FD_SET(s, &rd);
-    timeval tv{0, kSliceMs * 1000};
+    timeval tv{0, static_cast<long>(std::max<int64_t>(1000, waitUs))};
     const int n = select(0, &rd, nullptr, nullptr, &tv);
     if (sh->life.stop.load()) break;
     if (n == SOCKET_ERROR) {
+      flushPending(nowUs());
       end = socketError(WSAGetLastError(), "等待数据失败");
       break;
     }
+    const int64_t now = nowUs();
     if (n > 0) {
-      const int got = recv(s, reinterpret_cast<char*>(buf.data()), static_cast<int>(buf.size()), 0);
-      if (got > 0) {
-        const int64_t t = nowUs();
-        sh->gate.call([&](Sink& k) { k.onReceive(RxInfo{}, buf.data(), static_cast<size_t>(got), t); });
-      } else if (got == 0) {
+      if (now - probeStartUs >= kBurstProbeUs) {
+        burstMode = probeReads >= kBurstReadThreshold;
+        probeStartUs = now;
+        probeReads = 0;
+      }
+      ++probeReads;
+      if (!burstMode && probeReads >= kBurstReadThreshold) burstMode = true;
+
+      if (pending == 0) pendingStartUs = now;
+      bool gotEof = false;
+      std::optional<Error> recvErr;
+      while (pending < buf.size() && !sh->life.stop.load()) {
+        const int got = recv(s, reinterpret_cast<char*>(buf.data() + pending),
+                             static_cast<int>(buf.size() - pending), 0);
+        if (got > 0) {
+          pending += static_cast<size_t>(got);
+          continue;
+        }
+        if (got == 0) {
+          gotEof = true;
+        } else {
+          const int err = WSAGetLastError();
+          if (err != WSAEWOULDBLOCK) recvErr = socketError(err, "连接中断");
+        }
+        break;
+      }
+      const bool shouldFlush = gotEof || recvErr || !burstMode ||
+                               pending >= kCoalesceBytes ||
+                               (now - pendingStartUs) >= kCoalesceWindowUs;
+      if (shouldFlush) flushPending(now);
+      if (gotEof) {
         orderly = true;
         end = makeError("connection_closed", "对方已关闭连接");
         break;
-      } else if (WSAGetLastError() != WSAEWOULDBLOCK) {
-        end = socketError(WSAGetLastError(), "连接中断");
+      }
+      if (recvErr) {
+        end = std::move(recvErr);
         break;
+      }
+    } else {
+      if (pending > 0 && (now - pendingStartUs) >= kCoalesceWindowUs) flushPending(now);
+      if (now - probeStartUs >= kBurstProbeUs) {
+        burstMode = false;
+        probeStartUs = now;
+        probeReads = 0;
       }
     }
     maybeTick(sh->gate, lastTickUs);
   }
+  if (!sh->life.stop.load()) flushPending(nowUs());
   if (end) {
     {
       std::lock_guard<std::mutex> lock(sh->endMutex);
@@ -843,25 +910,38 @@ std::optional<Error> TcpServerTransport::acceptAll(Shared& sh) {
 }
 
 void TcpServerTransport::readPeer(Shared& sh, const std::shared_ptr<PeerConn>& p, std::vector<uint8_t>& buf) {
-  const int got = recv(p->sock.get(), reinterpret_cast<char*>(buf.data()), static_cast<int>(buf.size()), 0);
-  if (got > 0) {
+  size_t total = 0;
+  bool disconnected = false;
+  Error reason;
+  while (total < buf.size() && !sh.life.stop.load()) {
+    const int got = recv(p->sock.get(), reinterpret_cast<char*>(buf.data() + total),
+                         static_cast<int>(buf.size() - total), 0);
+    if (got > 0) {
+      total += static_cast<size_t>(got);
+      continue;
+    }
+    if (got == 0) {
+      disconnected = true;
+      reason = makeError("connection_closed", "对方已关闭连接");
+    } else {
+      const int e = WSAGetLastError();
+      if (e != WSAEWOULDBLOCK) {
+        disconnected = true;
+        reason = socketError(e, "连接中断");
+        if (reason.code != "connection_reset") reason.code = "io_error";
+      }
+    }
+    break;
+  }
+  if (total > 0) {
     RxInfo info;
     info.peerId = p->info.peerId;
     info.remoteAddress = p->info.remoteAddress;
     info.remotePort = p->info.remotePort;
     const int64_t t = nowUs();
-    sh.gate.call([&](Sink& k) { k.onReceive(info, buf.data(), static_cast<size_t>(got), t); });
-    return;
+    sh.gate.call([&](Sink& k) { k.onReceive(info, buf.data(), total, t); });
   }
-  Error reason;
-  if (got == 0) {
-    reason = makeError("connection_closed", "对方已关闭连接");
-  } else {
-    const int e = WSAGetLastError();
-    if (e == WSAEWOULDBLOCK) return;
-    reason = socketError(e, "连接中断");
-    if (reason.code != "connection_reset") reason.code = "io_error";
-  }
+  if (!disconnected) return;
   {
     std::lock_guard<std::mutex> lock(sh.peersMutex);
     sh.peers.erase(p->info.peerId);

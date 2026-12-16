@@ -4,6 +4,7 @@
 // lock held; SinkProxy takes it.
 #include <algorithm>
 #include <cstdio>
+#include <string_view>
 #include <utility>
 
 #include "core/bytes.h"
@@ -361,25 +362,87 @@ void Engine::Impl::resolveTxn(ChannelRuntime& rt, Instance& inst, const modbus::
 
 // ---------------------------------------------------------------- callbacks ----
 
+namespace {
+
+void appendJsonString(std::string& out, std::string_view s) {
+  out.push_back('"');
+  for (const unsigned char c : s) {
+    if (c == '"') out.append("\\\"");
+    else if (c == '\\') out.append("\\\\");
+    else if (c < 0x20) {
+      char buf[8];
+      std::snprintf(buf, sizeof buf, "\\u%04x", static_cast<unsigned>(c));
+      out.append(buf);
+    } else {
+      out.push_back(static_cast<char>(c));
+    }
+  }
+  out.push_back('"');
+}
+
+void appendBase64(std::string& out, const uint8_t* data, size_t len) {
+  static constexpr char kAlphabet[] =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  if (len == 0) return;
+  const size_t base = out.size();
+  const size_t b64Len = ((len + 2) / 3) * 4;
+  out.resize(base + b64Len);
+  char* dst = out.data() + base;
+  size_t i = 0;
+  for (; i + 3 <= len; i += 3) {
+    const uint32_t n = (uint32_t(data[i]) << 16) | (uint32_t(data[i + 1]) << 8) | data[i + 2];
+    dst[0] = kAlphabet[(n >> 18) & 63];
+    dst[1] = kAlphabet[(n >> 12) & 63];
+    dst[2] = kAlphabet[(n >> 6) & 63];
+    dst[3] = kAlphabet[n & 63];
+    dst += 4;
+  }
+  if (len - i == 1) {
+    const uint32_t n = uint32_t(data[i]) << 16;
+    dst[0] = kAlphabet[(n >> 18) & 63];
+    dst[1] = kAlphabet[(n >> 12) & 63];
+    dst[2] = '=';
+    dst[3] = '=';
+  } else if (len - i == 2) {
+    const uint32_t n = (uint32_t(data[i]) << 16) | (uint32_t(data[i + 1]) << 8);
+    dst[0] = kAlphabet[(n >> 18) & 63];
+    dst[1] = kAlphabet[(n >> 12) & 63];
+    dst[2] = kAlphabet[(n >> 6) & 63];
+    dst[3] = '=';
+  }
+}
+
+}  // namespace
+
 void Engine::Impl::onReceive(ChannelRuntime& rt, Instance& inst, const hal::RxInfo& info,
                              const uint8_t* data, size_t len, int64_t monoUs) {
   rt.rxBytes += len;
   ++rt.rxEvents;
-  Json j = Json::object();
-  j["channelId"] = rt.id;
-  j["direction"] = "rx";
-  j["byteCount"] = len;
-  j["data"] = bytes::toBase64(data, len);
+  std::string fields;
+  fields.reserve(rt.id.size() + ((len + 2) / 3) * 4 + 160);
+  fields.append("\"channelId\":");
+  appendJsonString(fields, rt.id);
+  fields.append(",\"direction\":\"rx\",\"byteCount\":");
+  fields.append(std::to_string(len));
+  fields.append(",\"data\":\"");
+  appendBase64(fields, data, len);
+  fields.push_back('"');
   if (inst.type == project::ChannelType::TcpServer) {
-    j["peerId"] = peerIdString(info.peerId);
-    j["remoteAddress"] = info.remoteAddress;
-    j["remotePort"] = info.remotePort;
+    fields.append(",\"peerId\":");
+    appendJsonString(fields, peerIdString(info.peerId));
+    fields.append(",\"remoteAddress\":");
+    appendJsonString(fields, info.remoteAddress);
+    fields.append(",\"remotePort\":");
+    fields.append(std::to_string(info.remotePort));
   } else if (inst.type == project::ChannelType::Udp) {
-    j["remoteAddress"] = info.remoteAddress;
-    j["remotePort"] = info.remotePort;
-    j["truncated"] = info.truncated;
+    fields.append(",\"remoteAddress\":");
+    appendJsonString(fields, info.remoteAddress);
+    fields.append(",\"remotePort\":");
+    fields.append(std::to_string(info.remotePort));
+    fields.append(",\"truncated\":");
+    fields.append(info.truncated ? "true" : "false");
   }
-  emit("data", std::move(j));
+  hub.publishJsonFields("data", fields, clock::wallUs());
   std::vector<modbus::Frame> frames;
   if (inst.type == project::ChannelType::TcpServer) {
     const auto it = inst.peers.find(info.peerId);

@@ -748,6 +748,28 @@ EDT_TEST(events_parallel_publishers_get_unique_ids) {
   CHECK_EQ(wrong, size_t{0});
 }
 
+EDT_TEST(events_publish_json_fields_matches_publish_schema) {
+  events::EventHub hub;
+  const uint64_t id1 = hub.publishJsonFields(
+      "data", "\"channelId\":\"ch-1\",\"direction\":\"rx\",\"byteCount\":3,\"data\":\"AQID\"", 123456);
+  const uint64_t id2 = hub.publishJsonFields("ping", "", 789000);
+  CHECK_EQ(id1, uint64_t{1});
+  CHECK_EQ(id2, uint64_t{2});
+  const auto msgs = parseMessages(readAll(hub, 0));
+  CHECK_EQ(msgs.size(), size_t{2});
+  CHECK_EQ(msgs[0].id, uint64_t{1});
+  CHECK_EQ(msgs[0].data.at("eventId"), Json("1"));
+  CHECK_EQ(msgs[0].data.at("type"), Json("data"));
+  CHECK_EQ(msgs[0].data.at("timestampUs"), Json("123456"));
+  CHECK_EQ(msgs[0].data.at("channelId"), Json("ch-1"));
+  CHECK_EQ(msgs[0].data.at("direction"), Json("rx"));
+  CHECK_EQ(msgs[0].data.at("byteCount"), Json(3));
+  CHECK_EQ(msgs[0].data.at("data"), Json("AQID"));
+  CHECK_EQ(msgs[1].data.at("eventId"), Json("2"));
+  CHECK_EQ(msgs[1].data.at("type"), Json("ping"));
+  CHECK_EQ(msgs[1].data.at("timestampUs"), Json("789000"));
+}
+
 // ------------------------------------------------------------ operations ----
 
 EDT_TEST(ops_default_limits_match_docs) {

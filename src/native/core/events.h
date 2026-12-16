@@ -13,6 +13,7 @@
 #include <deque>
 #include <mutex>
 #include <string>
+#include <string_view>
 
 #include "core/json.h"
 
@@ -31,6 +32,9 @@ class EventHub {
   // The event object starts with eventId (decimal string), type and timestampUs
   // (decimal string, wall clock), followed by the members of `payload`.
   uint64_t publish(const char* type, const Json& payload, int64_t timestampUs);
+  // Fast path for pre-formatted JSON object member fragments (e.g. `"channelId":"..."`).
+  // Avoids building intermediate Json trees for high-rate RX/TX data events.
+  uint64_t publishJsonFields(const char* type, std::string_view fieldsJson, int64_t timestampUs);
 
   uint64_t lastEventId() const;   // 0 when nothing was published yet
   uint64_t firstEventId() const;  // lastEventId() + 1 when the history is empty

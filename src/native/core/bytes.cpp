@@ -101,39 +101,45 @@ std::optional<std::vector<uint8_t>> parseBase64(std::string_view text, std::stri
 }
 
 std::string toBase64(const uint8_t* data, size_t len) {
-  std::string out;
-  out.reserve((len + 2) / 3 * 4);
+  if (len == 0) return {};
+  const size_t outLen = ((len + 2) / 3) * 4;
+  std::string out(outLen, '\0');
+  char* dst = out.data();
   size_t i = 0;
   for (; i + 3 <= len; i += 3) {
-    const uint32_t n = uint32_t(data[i]) << 16 | uint32_t(data[i + 1]) << 8 | data[i + 2];
-    out.push_back(kAlphabet[n >> 18 & 63]);
-    out.push_back(kAlphabet[n >> 12 & 63]);
-    out.push_back(kAlphabet[n >> 6 & 63]);
-    out.push_back(kAlphabet[n & 63]);
+    const uint32_t n = (uint32_t(data[i]) << 16) | (uint32_t(data[i + 1]) << 8) | data[i + 2];
+    dst[0] = kAlphabet[(n >> 18) & 63];
+    dst[1] = kAlphabet[(n >> 12) & 63];
+    dst[2] = kAlphabet[(n >> 6) & 63];
+    dst[3] = kAlphabet[n & 63];
+    dst += 4;
   }
   if (len - i == 1) {
     const uint32_t n = uint32_t(data[i]) << 16;
-    out.push_back(kAlphabet[n >> 18 & 63]);
-    out.push_back(kAlphabet[n >> 12 & 63]);
-    out += "==";
+    dst[0] = kAlphabet[(n >> 18) & 63];
+    dst[1] = kAlphabet[(n >> 12) & 63];
+    dst[2] = '=';
+    dst[3] = '=';
   } else if (len - i == 2) {
-    const uint32_t n = uint32_t(data[i]) << 16 | uint32_t(data[i + 1]) << 8;
-    out.push_back(kAlphabet[n >> 18 & 63]);
-    out.push_back(kAlphabet[n >> 12 & 63]);
-    out.push_back(kAlphabet[n >> 6 & 63]);
-    out.push_back('=');
+    const uint32_t n = (uint32_t(data[i]) << 16) | (uint32_t(data[i + 1]) << 8);
+    dst[0] = kAlphabet[(n >> 18) & 63];
+    dst[1] = kAlphabet[(n >> 12) & 63];
+    dst[2] = kAlphabet[(n >> 6) & 63];
+    dst[3] = '=';
   }
   return out;
 }
 
 std::string toHex(const uint8_t* data, size_t len, bool spaced) {
   static constexpr char kDigits[] = "0123456789ABCDEF";
-  std::string out;
-  out.reserve(len * 3);
+  if (len == 0) return {};
+  const size_t outLen = spaced ? (len * 3 - 1) : (len * 2);
+  std::string out(outLen, '\0');
+  char* dst = out.data();
   for (size_t i = 0; i < len; ++i) {
-    if (spaced && i) out.push_back(' ');
-    out.push_back(kDigits[data[i] >> 4]);
-    out.push_back(kDigits[data[i] & 0x0F]);
+    if (spaced && i) *dst++ = ' ';
+    *dst++ = kDigits[data[i] >> 4];
+    *dst++ = kDigits[data[i] & 0x0F];
   }
   return out;
 }

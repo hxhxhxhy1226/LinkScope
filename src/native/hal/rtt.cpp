@@ -380,6 +380,8 @@ class RttProtocolFilter {
     bool seggerBannerStripped = false;
   };
 
+  bool isPassThrough() const { return state_ == State::PassThrough; }
+
   Outcome feed(const uint8_t* data, size_t len, int64_t us) {
     Outcome out;
     if (len == 0) return out;
@@ -609,10 +611,14 @@ class BridgeRttTransport final : public Transport, private Sink {
   }
 
   void onReceive(const RxInfo& info, const uint8_t* data, size_t len, int64_t us) override {
+    if (filter_.isPassThrough()) {
+      if (len > 0) sink_->onReceive(info, data, len, us);
+      return;
+    }
     applyOutcome(info, filter_.feed(data, len, us), us);
   }
   void onTick(int64_t us) override {
-    applyOutcome(RxInfo{}, filter_.onTick(us), us);
+    if (!filter_.isPassThrough()) applyOutcome(RxInfo{}, filter_.onTick(us), us);
     sink_->onTick(us);
   }
   void onStopped(bool orderly, const Error& reason, int64_t us) override {
@@ -732,11 +738,15 @@ class UsbRttTransport final : public Transport, private Sink {
   // All callbacks run on the TCP reader. Commander stderr/stdout can contain driver
   // diagnostics at any time. Drain them on the reader tick without emitting RX data.
   void onReceive(const RxInfo& info, const uint8_t* data, size_t len, int64_t us) override {
+    if (filter_.isPassThrough()) {
+      if (len > 0) sink_->onReceive(info, data, len, us);
+      return;
+    }
     applyOutcome(info, filter_.feed(data, len, us), us);
   }
   void onTick(int64_t us) override {
     commander_->drain();
-    applyOutcome(RxInfo{}, filter_.onTick(us), us);
+    if (!filter_.isPassThrough()) applyOutcome(RxInfo{}, filter_.onTick(us), us);
     sink_->onTick(us);
   }
   void onStopped(bool, const Error& reason, int64_t us) override {

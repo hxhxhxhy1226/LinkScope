@@ -38,6 +38,43 @@ uint64_t EventHub::publish(const char* type, const Json& payload, int64_t timest
   return id;
 }
 
+uint64_t EventHub::publishJsonFields(const char* type, std::string_view fieldsJson,
+                                     int64_t timestampUs) {
+  std::lock_guard<std::mutex> lock(mu_);
+  const uint64_t id = lastId_ + 1;
+  const std::string idStr = std::to_string(id);
+  const std::string tsStr = std::to_string(timestampUs);
+  const std::string_view typeSv(type);
+  std::string text;
+  text.reserve(idStr.size() * 2 + typeSv.size() + tsStr.size() + fieldsJson.size() + 64);
+  text.append("id: ");
+  text.append(idStr);
+  text.append("\ndata: {\"eventId\":\"");
+  text.append(idStr);
+  text.append("\",\"type\":\"");
+  text.append(typeSv);
+  text.append("\",\"timestampUs\":\"");
+  text.append(tsStr);
+  text.push_back('"');
+  if (!fieldsJson.empty()) {
+    text.push_back(',');
+    text.append(fieldsJson);
+  }
+  text.append("}\n\n");
+  lastId_ = id;
+  totalBytes_ += text.size();
+  historyBytes_ += text.size();
+  history_.push_back(Entry{id, std::move(text), totalBytes_});
+  while (!history_.empty() &&
+         (history_.size() > limits_.historyEvents || historyBytes_ > limits_.historyBytes)) {
+    evictedEndOffset_ = history_.front().endOffset;
+    historyBytes_ -= history_.front().text.size();
+    history_.pop_front();
+  }
+  cv_.notify_all();
+  return id;
+}
+
 uint64_t EventHub::lastEventId() const {
   std::lock_guard<std::mutex> lock(mu_);
   return lastId_;
@@ -67,12 +104,18 @@ EventHub::Cursor EventHub::read(uint64_t& cursor, uint64_t limitId, size_t maxBy
   const uint64_t first = history_.empty() ? lastId_ + 1 : history_.front().id;
   if (cursor > lastId_) return Cursor::Invalid;
   if (cursor + 1 < first) return Cursor::Evicted;
-  size_t written = 0;
-  while (cursor < lastId_ && cursor < limitId) {
+  size_t planned = 0;
+  uint64_t scan = cursor;
+  while (scan < lastId_ && scan < limitId) {
+    const Entry& e = history_[static_cast<size_t>(scan + 1 - first)];
+    if (planned > 0 && planned + e.text.size() > maxBytes) break;
+    planned += e.text.size();
+    scan = e.id;
+  }
+  if (planned > 0) out.reserve(out.size() + planned);
+  while (cursor < scan) {
     const Entry& e = history_[static_cast<size_t>(cursor + 1 - first)];
-    if (written > 0 && written + e.text.size() > maxBytes) break;
-    out += e.text;
-    written += e.text.size();
+    out.append(e.text);
     cursor = e.id;
   }
   return Cursor::Ok;
