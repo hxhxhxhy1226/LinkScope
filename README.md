@@ -9,7 +9,7 @@
 Windows C++17 原生服务独占底层硬件通信，系统浏览器提供零外部依赖的离线工作台。<br>
 点击左侧通道即刻直切接收页面，RTT 日志五色分级高亮，收发每一字节真实可核。
 
-![version](https://img.shields.io/badge/version-0.9.5-0969da)
+![version](https://img.shields.io/badge/version-0.9.6-0969da)
 ![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0969da)
 ![Backend](https://img.shields.io/badge/C%2B%2B17-Native%20Win32-1a7f37)
 ![License](https://img.shields.io/badge/License-MIT-1a7f37)
