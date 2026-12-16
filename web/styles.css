@@ -579,7 +579,7 @@ fieldset { margin: 0; padding: 0; border: 0; min-width: 0; }
 .pb-sub { font-size: 11px; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pagebar .right { margin-left: auto; display: flex; gap: 8px; align-items: center; }
 @media (min-width: 761px) {
-  body[data-view="terminal"] .pagebar, body[data-view="can"] .pagebar { display: none; }
+  .pagebar.pagebar-desktop-hide { display: none; }
   .mob-conn-btn { display: none; }
 }
 
@@ -608,7 +608,23 @@ fieldset { margin: 0; padding: 0; border: 0; min-width: 0; }
 /* ============================================================================
    视图容器与通用大圆角卡片
    ============================================================================ */
-.view { flex: 1 1 0; min-height: 0; min-width: 0; display: flex; flex-direction: column; overflow-y: auto; padding-bottom: 4px; }
+.view-stage {
+  position: relative; flex: 1 1 0; min-height: 0; min-width: 0;
+  display: flex; flex-direction: column; overflow: hidden;
+}
+.view { flex: 1 1 0; min-height: 0; min-width: 0; display: flex; flex-direction: column; overflow-y: auto; padding-bottom: 4px; contain: layout style; }
+@media (min-width: 761px) and (min-height: 481px) {
+  .view-stage > .view {
+    position: relative; z-index: 1;
+  }
+  .view-stage > .view[hidden] {
+    display: flex !important;
+    position: absolute; inset: 0;
+    visibility: hidden; pointer-events: none;
+    z-index: 0; overflow: hidden;
+    contain: strict;
+  }
+}
 .panel {
   background: var(--panel); border: 1px solid var(--line); border-radius: 16px;
   box-shadow: var(--sh1); overflow: hidden; min-width: 0;
@@ -678,7 +694,14 @@ fieldset { margin: 0; padding: 0; border: 0; min-width: 0; }
 .msglist {
   flex: 1 1 0; min-height: 110px; overflow-y: auto; overflow-x: hidden; padding: 0;
   scrollbar-gutter: stable; font-family: var(--mono); font-size: 11.5px; overscroll-behavior: contain;
+  overflow-anchor: none;
 }
+.msglist:not(:empty)::before,
+.msglist:not(:empty)::after {
+  content: ""; display: block; width: 0; pointer-events: none;
+}
+.msglist:not(:empty)::before { height: var(--v-top, 0px); }
+.msglist:not(:empty)::after { height: var(--v-bot, 0px); }
 .msglist.nowrap { overflow-x: auto; }
 .msglist:empty { display: flex; align-items: center; justify-content: center; }
 .msglist:empty::before {
@@ -690,7 +713,7 @@ fieldset { margin: 0; padding: 0; border: 0; min-width: 0; }
   grid-template-columns: 104px minmax(90px, 136px) 64px 58px minmax(0, 1fr);
   align-items: start; column-gap: 10px; min-height: 27px; width: 100%; min-width: 0;
   padding: 3px 14px; border-bottom: 1px solid var(--row-line);
-  white-space: normal; contain: style;
+  white-space: normal; contain: layout style;
 }
 .row:last-child { border-bottom: none; }
 .row:hover { background: var(--rx-bg); }
@@ -701,8 +724,8 @@ fieldset { margin: 0; padding: 0; border: 0; min-width: 0; }
 .row .ch { color: var(--text-2); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; line-height: 19px; }
 .row .len { color: var(--text-2); font-size: 11px; text-align: right; white-space: nowrap; line-height: 19px; }
 .row .bytes {
-  grid-column: 5; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere;
-  word-break: normal; font-weight: 500; letter-spacing: .25px; line-height: 19px; user-select: text;
+  grid-column: 5; min-width: 0; white-space: pre-wrap; overflow-wrap: break-word;
+  word-break: normal; font-weight: 500; line-height: 19px; user-select: text;
 }
 .row .flag {
   grid-column: 5; color: var(--warn); font-family: var(--ui); font-size: 11px;
@@ -894,7 +917,14 @@ fieldset { margin: 0; padding: 0; border: 0; min-width: 0; }
 .can-frame-list {
   flex: 1 1 0; min-height: 100px; overflow-y: auto; overflow-x: hidden;
   scrollbar-gutter: stable; font-size: 11.5px; overscroll-behavior: contain;
+  overflow-anchor: none;
 }
+.can-frame-list:not(:empty)::before,
+.can-frame-list:not(:empty)::after {
+  content: ""; display: block; width: 0; pointer-events: none;
+}
+.can-frame-list:not(:empty)::before { height: var(--v-top, 0px); }
+.can-frame-list:not(:empty)::after { height: var(--v-bot, 0px); }
 .can-frame-list:empty { display: flex; align-items: center; justify-content: center; }
 .can-frame-list:empty::before {
   content: "暂无 CAN / CANFD 帧数据，启动子通道后将实时显示…";
@@ -1014,7 +1044,7 @@ progress.can-det-prog { width: 100%; height: 8px; accent-color: var(--accent); b
    VOFA+ 级实时波形示波器视图 (.view-waveform)
    ============================================================================ */
 .view-waveform { overflow: hidden; padding-bottom: 4px; }
-.wf-card { flex: 1 1 0; min-height: 220px; display: flex; flex-direction: column; border-radius: 16px; overflow: hidden; }
+.wf-card { flex: 1 1 0; min-height: 220px; display: flex; flex-direction: column; border-radius: 16px; overflow: hidden; contain: layout style; }
 .wf-tools {
   flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 5px 7px;
   padding: 6px 12px; border-bottom: 1px solid var(--line);
@@ -1055,8 +1085,9 @@ progress.can-det-prog { width: 100%; height: 8px; accent-color: var(--accent); b
 .wf-cursor-badge.v1 { background: #007aff; }
 .wf-cursor-badge.v2 { background: #ff9500; }
 .wf-cursor-summary { font-size: 11px; color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
-.wf-canvas-wrap { position: relative; flex: 1 1 0; min-width: 0; min-height: 160px; overflow: hidden; }
+.wf-canvas-wrap { position: relative; flex: 1 1 0; min-width: 0; min-height: 160px; overflow: hidden; contain: layout style; }
 .wf-canvas { display: block; width: 100%; height: 100%; cursor: crosshair; user-select: none; }
+.wf-layer-gl, .wf-layer-ov { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; display: block; }
 .wf-canvas.dragging { cursor: grabbing; }
 .wf-canvas.cursor-ns { cursor: ns-resize; }
 .wf-canvas.cursor-ew { cursor: ew-resize; }
@@ -1117,6 +1148,7 @@ progress.can-det-prog { width: 100%; height: 8px; accent-color: var(--accent); b
 .wf-side {
   display: flex; flex-direction: column; min-height: 0;
   border-left: 1px solid var(--line); background: var(--bg-side);
+  contain: layout style;
 }
 .wf-side-hd {
   flex: none; display: flex; align-items: center; justify-content: space-between;
@@ -1148,6 +1180,7 @@ progress.can-det-prog { width: 100%; height: 8px; accent-color: var(--accent); b
 }
 .wf-ch-item {
   width: 100%; display: flex; flex-direction: column; align-items: stretch; gap: 3px;
+  contain: layout style;
   padding: 6px 8px; border-radius: 10px; border: 1px solid var(--line);
   border-left-width: 3px; background: var(--panel);
   transition: border-color .12s ease, opacity .12s ease;

@@ -1,11 +1,12 @@
 // terminal.js: 终端报文视图 (ARCHITECTURE.md #ui 终端与分析). A ring keeps the newest
-// 2000 rows (data, peer and line events, notices) and the DOM never holds more.
+// 2000 rows (data, peer and line events, notices) and the DOM renders only the visible
+// virtual viewport window (keeping DOM nodes tiny even under 8 MB of 4 KiB binary bursts).
 // Pausing, clearing and filtering change only the view: capture continues and no device
 // data is cleared. Stream channels (serial, tcpClient, tcpServer, jlinkRtt) share
 // per-(channel, direction, peer) streaming UTF-8 decoding, automatic boundary wrapping,
 // multi-slice rendering for large bursts, and optional short-gap coalescing (<= 15 ms,
 // <= 4096 B). UDP datagrams are never coalesced and decode independently per datagram.
-import { $, el, svgEl, big, fmtTime, toHex, textView, b64ToBytes, onFrame, toast, downloadTextFile } from './util.js';
+import { $, el, svgEl, big, fmtCount, fmtTime, toHex, textView, eventBytes, onFrame, toast, downloadTextFile } from './util.js';
 import { S, on, select, channels, channelById, runtime } from './state.js';
 import { channelName, hostPort, LINE_ERROR_TEXT, UI_ICON_SHAPES } from './labels.js';
 
@@ -13,17 +14,30 @@ const VIEW_ROWS = 2000;          // limits.viewRows
 const MAX_ROW_BYTES = 4096;      // bytes rendered per row; stream bursts > 4096 B split cleanly across rows
 const MAX_EVENT_SLICES = 32;     // max rows emitted from a single giant stream event (128 KiB)
 const COALESCE_GAP_US = 15000n;  // 15 ms idle window for coalescing adjacent stream chunks
+const VIRTUAL_MIN_ROWS = 40;     // virtualize once rows > 40 or total payload > 16 KiB
+const VIRTUAL_MIN_BYTES = 16384;
+const VIRTUAL_MAX_OVERSCAN_ROWS = 20;
+const VIRTUAL_MAX_RENDER_ROWS = 48; // hard cap on mounted DOM rows in virtual mode
+const VIRTUAL_MAX_CHARS = 12000;    // hard char budget in virtual mode (12K chars already fills >3x viewport height)
+const VIRTUAL_MIN_ROW_H = 27;
+const LIVE_RENDER_THROTTLE_MS = 100; // ~10 Hz cap for continuous high-rate bursts; interactive/idle is 0 ms instant
 const STREAM_TYPES = new Set(['serial', 'tcpClient', 'tcpServer', 'jlinkRtt']);
+const CTRL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
+const CTRL_RE_G = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g;
 const GAP_REASON = {
   history_evicted: '历史已淘汰', client_too_slow: '页面接收过慢', instance_changed: '后端已重启',
   invalid_cursor: '续接游标无效', sequence_gap: '事件序号不连续', resync_required: '需要重新同步',
 };
 
-let ring = [];          // oldest first
+let ring = [];          // oldest first (up to VIEW_ROWS)
 let ringHead = 0;       // avoids O(N) Array.shift() on bursts
-let pending = [];       // entries not yet in the DOM
-let dirtyRows = new Set(); // already-rendered entries updated by coalescing or EOF flush
-let expiredNodes = [];  // evicted DOM nodes removed in the next animation frame
+let filtered = [];      // visible rows snapshot (frozen while paused)
+let filteredHead = 0;   // O(1) head pointer for filtered eviction
+let filteredBytes = 0;  // total byteCount across active filtered rows (triggers virtualization on giant blobs)
+let mountedRows = [];   // rows currently attached in #msglist DOM
+let dirtyRows = new Set(); // already-mounted entries updated by coalescing or EOF flush
+let viewDirty = true;   // true when DOM needs sync (deferred while terminal tab is hidden)
+let fullSyncNeeded = true;
 let evicted = 0;        // data/event rows pushed out of the ring since the last clear
 let pausedAdded = 0;
 let paused = false;
@@ -35,6 +49,17 @@ let filter = { channelId: '', direction: '', query: '' };
 let allChannelsMode = false;
 let pendingChannelFilter = null; // channelId selected before SSE project.updated arrives
 let list = null;
+let cachedListW = 0;
+let cachedListH = 0;
+let lastMeasuredWidth = 0;
+let suppressScrollUntil = 0;
+let lastKnownScrollTop = 0;
+let lastLiveRenderMs = 0;
+let liveRenderTimer = 0;
+let virtualActive = false;
+let lastVTop = '';
+let lastVBot = '';
+let offsetsBuf = new Float64Array(VIEW_ROWS + 1);
 // channelId -> Map<`${direction}\0${peerId}`, { decoder: TextDecoder, lastRow: object|null }>
 const channelStreams = new Map();
 
@@ -54,19 +79,54 @@ export function classifyRttLogLine(line) {
 
 const nowUs = () => BigInt(Date.now()) * 1000n;
 const reasonText = (r) => (r && typeof r === 'object' ? r.message || r.code : r) || '';
-const flush = onFrame(() => render(false));
-const noteFlush = onFrame(notes);
+
+function isTerminalVisible() {
+  if (typeof document === 'undefined' || document.hidden) return false;
+  const v = $('view-terminal');
+  return !v || !v.hidden;
+}
+
+const flush = onFrame(() => {
+  if (!isTerminalVisible()) { viewDirty = true; return; }
+  const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  // Keep low-rate / interactive / first renders 0ms instant; throttle sustained high-speed bursts to ~12.5 Hz
+  // so the main thread stays completely free for clicks, tab switches, and smooth scrolling.
+  if (shouldVirtualize(filteredCount()) && lastLiveRenderMs > 0 && (now - lastLiveRenderMs < LIVE_RENDER_THROTTLE_MS)) {
+    if (!liveRenderTimer) {
+      liveRenderTimer = setTimeout(() => {
+        liveRenderTimer = 0;
+        if (isTerminalVisible() && viewDirty) flush();
+      }, LIVE_RENDER_THROTTLE_MS - (now - lastLiveRenderMs));
+      if (liveRenderTimer && typeof liveRenderTimer.unref === 'function') liveRenderTimer.unref();
+    }
+    return;
+  }
+  lastLiveRenderMs = now;
+  if (liveRenderTimer) { clearTimeout(liveRenderTimer); liveRenderTimer = 0; }
+  render(false);
+});
+const noteFlush = onFrame(() => {
+  if (!isTerminalVisible()) { viewDirty = true; return; }
+  notes();
+});
 
 function formatStreamText(text) {
-  return text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g,
+  if (!text || !CTRL_RE.test(text)) return text;
+  return text.replace(CTRL_RE_G,
     (c) => (c === '\u007f' ? '␡' : String.fromCharCode(0x2400 + c.charCodeAt(0))));
 }
 
-function concatBytes(a, b) {
-  const out = new Uint8Array(a.length + b.length);
-  out.set(a, 0);
-  out.set(b, a.length);
-  return out;
+function appendRowBytes(row, extra) {
+  const curLen = row.bytes.length;
+  const nextLen = curLen + extra.length;
+  if (!row._buf || row._buf.length < nextLen) {
+    const cap = Math.max(MAX_ROW_BYTES, nextLen);
+    const nextBuf = new Uint8Array(cap);
+    nextBuf.set(row.bytes, 0);
+    row._buf = nextBuf;
+  }
+  row._buf.set(extra, curLen);
+  row.bytes = row._buf.subarray(0, nextLen);
 }
 
 function lastEntry() {
@@ -78,15 +138,125 @@ function sealTail() {
   if (tail) tail.sealed = true;
 }
 
+// Fast O(1) detector for raw binary telemetry (e.g. JustFloat/CustomFrame) arriving on
+// an RTT stream in `auto` mode. Real UTF-8 text logs (including Chinese & ANSI escapes)
+// return false and keep text/level-highlighted rendering; raw binary rows display as
+// clean readable Hex instead of triggering 100x slower DirectWrite fallback on mojibake.
+function isLikelyBinaryRow(row) {
+  if (row._isBin !== undefined) return row._isBin;
+  const b = row.bytes;
+  if (!b || b.length < 16) { row._isBin = false; return false; }
+  const lim = b.length < 128 ? b.length : 128;
+  let nul = 0;
+  let ctrl = 0;
+  let badUtf8 = 0;
+  let i = 0;
+  while (i < lim) {
+    const c = b[i];
+    if (c < 0x80) {
+      if (c === 0) nul++;
+      else if (c < 0x20 && c !== 9 && c !== 10 && c !== 13 && c !== 27) ctrl++;
+      i++;
+    } else if (c >= 0xc2 && c <= 0xdf) {
+      if (i + 1 >= lim) break;
+      if ((b[i + 1] & 0xc0) === 0x80) i += 2;
+      else { badUtf8++; i++; }
+    } else if (c >= 0xe0 && c <= 0xef) {
+      if (i + 2 >= lim) break;
+      const b1 = b[i + 1], b2 = b[i + 2];
+      if ((b1 & 0xc0) === 0x80 && (b2 & 0xc0) === 0x80 && !(c === 0xe0 && b1 < 0xa0) && !(c === 0xed && b1 > 0x9f)) i += 3;
+      else { badUtf8++; i++; }
+    } else if (c >= 0xf0 && c <= 0xf4) {
+      if (i + 3 >= lim) break;
+      const b1 = b[i + 1], b2 = b[i + 2], b3 = b[i + 3];
+      if ((b1 & 0xc0) === 0x80 && (b2 & 0xc0) === 0x80 && (b3 & 0xc0) === 0x80 && !(c === 0xf0 && b1 < 0x90) && !(c === 0xf4 && b1 > 0x8f)) i += 4;
+      else { badUtf8++; i++; }
+    } else {
+      badUtf8++;
+      i++;
+    }
+  }
+  const res = (nul > 0 && (nul + ctrl + badUtf8) * 4 >= lim) || ((ctrl + badUtf8) * 3 >= lim);
+  row._isBin = res;
+  return res;
+}
+
 function isTextShown(row) {
   if (view === 'hex') return false;
   if (view === 'text') return true;
-  return row.channelType === 'jlinkRtt';
+  return row.channelType === 'jlinkRtt' && !isLikelyBinaryRow(row);
+}
+
+const scratchDecoder = new TextDecoder('utf-8');
+
+// Computes the exact trailing incomplete UTF-8 byte sequence (0–3 bytes) resulting from
+// feeding (prevCarry, bytes) to a UTF-8 stream decoder, in O(1) inspecting only the tail!
+function nextUtf8Carry(prevCarry, bytes) {
+  const bLen = bytes ? bytes.length : 0;
+  const pLen = prevCarry ? prevCarry.length : 0;
+  const total = pLen + bLen;
+  if (total === 0) return null;
+  const byteAt = (idx) => (idx < pLen ? prevCarry[idx] : bytes[idx - pLen]);
+  const last = byteAt(total - 1);
+  if (last < 0x80) return null; // ends in ASCII: guaranteed complete
+  const minIdx = Math.max(0, total - 3);
+  for (let i = total - 1; i >= minIdx; i--) {
+    const b = byteAt(i);
+    if ((b & 0xc0) === 0x80) continue; // continuation byte 10xxxxxx
+    // Check valid UTF-8 lead byte ranges (0xC2..0xF4); invalid leads (0xC0, 0xC1, >=0xF5) cannot start a multi-byte sequence
+    let need = 0;
+    if (b >= 0xc2 && b <= 0xdf) need = 2;
+    else if (b >= 0xe0 && b <= 0xef) need = 3;
+    else if (b >= 0xf0 && b <= 0xf4) need = 4;
+    else return null;
+    const have = total - i;
+    if (have >= need) return null;
+    // Validate 2nd byte range for 3/4-byte sequences so invalid prefixes don't falsely carry
+    if (have >= 2) {
+      const b1 = byteAt(i + 1);
+      if ((b === 0xe0 && b1 < 0xa0) || (b === 0xed && b1 > 0x9f) || (b === 0xf0 && b1 < 0x90) || (b === 0xf4 && b1 > 0x8f)) {
+        return null;
+      }
+    }
+    const carry = new Uint8Array(have);
+    for (let k = 0; k < have; k++) carry[k] = byteAt(i + k);
+    return carry;
+  }
+  return null;
+}
+
+function decodeRowUtf8(prevCarry, bytes) {
+  // Always reset scratchDecoder cleanly (previous decode ended with stream: false or empty flush)
+  if (prevCarry && prevCarry.length) scratchDecoder.decode(prevCarry, { stream: true });
+  const text = scratchDecoder.decode(bytes, { stream: true });
+  scratchDecoder.decode(); // reset internal state for next independent call
+  return text;
+}
+
+function getRawStreamText(row) {
+  if (row._lazyStream) {
+    row.rawStreamText = decodeRowUtf8(row._prevCarry, row.bytes) + (row._eofSuffix || '');
+    row._lazyStream = false;
+  }
+  if (row._textParts) {
+    row.rawStreamText = (row.rawStreamText || '') + row._textParts.join('');
+    row._textParts = null;
+  }
+  return row.rawStreamText;
 }
 
 function displayBytes(row) {
-  if (isTextShown(row)) return row.streamText !== undefined ? row.streamText : textView(row.bytes);
-  return toHex(row.bytes);
+  if (isTextShown(row)) {
+    const raw = getRawStreamText(row);
+    if (raw !== undefined) {
+      if (row._fmtText === undefined) row._fmtText = formatStreamText(raw);
+      return row._fmtText;
+    }
+    if (row._textView === undefined) row._textView = textView(row.bytes);
+    return row._textView;
+  }
+  if (row._hexText === undefined) row._hexText = toHex(row.bytes);
+  return row._hexText;
 }
 
 function rowFlagsText(e) {
@@ -97,17 +267,30 @@ function rowFlagsText(e) {
   return flags.join('');
 }
 
+function filteredCount() {
+  return filtered.length - filteredHead;
+}
+
+function compactFiltered() {
+  if (filteredHead > 0) {
+    filtered = filtered.slice(filteredHead);
+    filteredHead = 0;
+  }
+}
+
 function push(entry) {
   ring.push(entry);
   if (ring.length - ringHead > VIEW_ROWS) {
     const old = ring[ringHead++];
     old.gone = true;
     dirtyRows.delete(old);
-    if (old.node && !paused) {
-      expiredNodes.push(old.node);
-      old.node = null;
-    }
     if (old.kind !== 'notice') evicted++;
+    if (!paused && old.inFiltered) {
+      old.inFiltered = false;
+      filteredBytes = Math.max(0, filteredBytes - (old.bytes ? old.bytes.length : 0));
+      while (filteredHead < filtered.length && filtered[filteredHead].gone) filteredHead++;
+      if (filteredHead >= VIEW_ROWS) compactFiltered();
+    }
     if (ringHead >= VIEW_ROWS) {
       ring = ring.slice(ringHead);
       ringHead = 0;
@@ -116,16 +299,23 @@ function push(entry) {
   if (paused) {
     if (entry.kind !== 'notice') pausedAdded++;
   } else {
-    entry.inPending = true;
-    pending.push(entry);
-    if (pending.length > VIEW_ROWS) {
-      const cut = pending.length - VIEW_ROWS;
-      for (let i = 0; i < cut; i++) pending[i].inPending = false;
-      pending = pending.slice(-VIEW_ROWS);
+    if (visible(entry)) {
+      entry.inFiltered = true;
+      filtered.push(entry);
+      filteredBytes += entry.bytes ? entry.bytes.length : 0;
+      while (filteredCount() > VIEW_ROWS) {
+        const drop = filtered[filteredHead++];
+        drop.inFiltered = false;
+        filteredBytes = Math.max(0, filteredBytes - (drop.bytes ? drop.bytes.length : 0));
+      }
+      if (filteredHead >= VIEW_ROWS) compactFiltered();
+      viewDirty = true;
+      if (isTerminalVisible()) flush();
+      else fullSyncNeeded = true;
     }
-    flush();
   }
-  noteFlush();
+  if (isTerminalVisible()) noteFlush();
+  else viewDirty = true;
 }
 
 const notice = (text, tone) => {
@@ -150,33 +340,36 @@ function visible(e) {
 }
 
 // Stream channels (serial, tcpClient, tcpServer, jlinkRtt) may split multi-byte UTF-8
-// code points across OS reads. Decode at capture time per (channelId, direction, peerId)
-// so filtering, pausing and switching to Hex never lose partial code points or raw bytes.
+// code points across OS reads. Track the exact 0–3 byte incomplete UTF-8 carry per
+// (channelId, direction, peerId) in O(1) and decode full row text lazily on display.
 function getStream(channelId, direction, peerId) {
   let streams = channelStreams.get(channelId);
   if (!streams) { streams = new Map(); channelStreams.set(channelId, streams); }
   const key = `${direction}\0${peerId}`;
   let stream = streams.get(key);
-  if (!stream) { stream = { decoder: new TextDecoder('utf-8'), lastRow: null }; streams.set(key, stream); }
+  if (!stream) { stream = { carry: null, lastRow: null }; streams.set(key, stream); }
   return stream;
 }
 
-function decodeStreamChunk(stream, shownBytes, allBytes) {
-  const text = stream.decoder.decode(shownBytes, { stream: true });
-  // Advance the decoder past omitted tail bytes too, so the next read starts cleanly.
-  if (allBytes.length > shownBytes.length) stream.decoder.decode(allBytes.subarray(shownBytes.length), { stream: true });
-  return formatStreamText(text);
-}
-
 function flushStreamEntry(stream) {
-  const tail = stream.decoder.decode(); // incomplete UTF-8 at EOF renders U+FFFD
   const row = stream.lastRow;
   if (row) row.sealed = true;
-  if (tail && row && !row.gone && row.byteCount === row.bytes.length) {
-    row.streamText = (row.streamText || '') + formatStreamText(tail);
+  const hasIncomplete = !!(stream.carry && stream.carry.length);
+  stream.carry = null;
+  if (hasIncomplete && row && !row.gone && row.byteCount === row.bytes.length) {
+    if (row._lazyStream) {
+      row._eofSuffix = (row._eofSuffix || '') + '\uFFFD';
+    } else if (row._textParts) {
+      row._textParts.push('\uFFFD');
+    } else {
+      row.rawStreamText = (row.rawStreamText || '') + '\uFFFD';
+    }
+    row._fmtText = undefined;
+    row._measuredH = 0;
     if (!paused && row.node && isTextShown(row)) {
       dirtyRows.add(row);
-      flush();
+      viewDirty = true;
+      if (isTerminalVisible()) flush();
     }
   }
 }
@@ -221,7 +414,7 @@ function serialWireTimingUs(ch, byteCount) {
 function canCoalesce(prev, ch, ev, channelType, tsBig, all, incomingCount, peerId, operationId) {
   if (!coalesce || !prev || prev.gone || prev.sealed) return false;
   if (prev.kind !== 'data' || !STREAM_TYPES.has(channelType)) return false; // UDP is strictly never coalesced
-  if (paused && prev.node) return false; // never mutate a frozen row while scroll is paused
+  if (paused && prev.inFiltered) return false; // never mutate a frozen row while scroll is paused
   if (prev.channelId !== ev.channelId || prev.direction !== ev.direction) return false;
   if (prev.channelType !== channelType) return false;
   if (prev.peerId !== peerId || prev.operationId !== operationId) return false;
@@ -312,25 +505,330 @@ function updateRowNode(e) {
   else if (flagText) e.node.append(el('span', { class: 'flag', text: flagText }));
 }
 
-function render(force) {
-  if (!list || (paused && !force)) return;
-  if (expiredNodes.length) {
-    for (const node of expiredNodes) if (typeof node.remove === 'function') node.remove();
-    expiredNodes = [];
+function estimateRowHeight(row, listWidth) {
+  if (row._measuredH > 0 && row._measuredW === listWidth && row._measuredWrap === wrapLines && row._measuredView === view) {
+    return row._measuredH;
   }
+  if (row.kind !== 'data') return VIRTUAL_MIN_ROW_H;
+  const byteLen = row.bytes ? row.bytes.length : 0;
+  if (!wrapLines) {
+    if (isTextShown(row) && byteLen > 0) {
+      if (row._nlCount === undefined) {
+        let nl = 1;
+        const b = row.bytes;
+        for (let i = 0; i < b.length; i++) if (b[i] === 0x0a) nl++;
+        row._nlCount = nl;
+      }
+      if (row._nlCount > 1) return Math.max(VIRTUAL_MIN_ROW_H, row._nlCount * 19 + 8);
+    }
+    return VIRTUAL_MIN_ROW_H;
+  }
+  const availW = Math.max(160, listWidth - 360);
+  const charsPerLine = Math.max(18, Math.floor(availW / 7.2));
+  const charCount = isTextShown(row)
+    ? (row.rawStreamText !== undefined && !row._textParts ? row.rawStreamText.length : byteLen)
+    : (byteLen * 3);
+  const estLines = Math.max(1, Math.min(400, Math.ceil(charCount / charsPerLine)));
+  return Math.max(VIRTUAL_MIN_ROW_H, estLines * 19 + 8);
+}
+
+function clearMounted() {
+  for (const r of mountedRows) r.node = null;
+  mountedRows = [];
+}
+
+function setVirtualPad(topPx, botPx) {
+  if (!list || !list.style) return;
+  const topStr = topPx > 0 ? `${Math.round(topPx)}px` : '0px';
+  const botStr = botPx > 0 ? `${Math.round(botPx)}px` : '0px';
+  if (lastVTop !== topStr) {
+    lastVTop = topStr;
+    if (typeof list.style.setProperty === 'function') list.style.setProperty('--v-top', topStr);
+    else list.style['--v-top'] = topStr;
+  }
+  if (lastVBot !== botStr) {
+    lastVBot = botStr;
+    if (typeof list.style.setProperty === 'function') list.style.setProperty('--v-bot', botStr);
+    else list.style['--v-bot'] = botStr;
+  }
+}
+
+function shouldVirtualize(n) {
+  if (!list) return false;
+  const h = cachedListH > 0 ? cachedListH : list.clientHeight;
+  if (!(h > 0)) return false;
+  return n > VIRTUAL_MIN_ROWS || filteredBytes > VIRTUAL_MIN_BYTES;
+}
+
+function renderDirect(n) {
+  virtualActive = false;
+  setVirtualPad(0, 0);
+
+  if (fullSyncNeeded) {
+    fullSyncNeeded = false;
+    clearMounted();
+    dirtyRows.clear();
+    const frag = document.createDocumentFragment();
+    for (let i = filteredHead; i < filtered.length; i++) {
+      const e = filtered[i];
+      e.node = rowNode(e);
+      mountedRows.push(e);
+      frag.append(e.node);
+    }
+    list.replaceChildren();
+    list.append(frag);
+  } else {
+    // Evict mounted rows that left the head of filtered
+    let removeCount = 0;
+    while (removeCount < mountedRows.length && !mountedRows[removeCount].inFiltered) {
+      const r = mountedRows[removeCount++];
+      if (r.node && typeof r.node.remove === 'function') r.node.remove();
+      r.node = null;
+    }
+    if (removeCount > 0) mountedRows.splice(0, removeCount);
+
+    if (dirtyRows.size) {
+      for (const row of dirtyRows) if (!row.gone && row.node) updateRowNode(row);
+      dirtyRows.clear();
+    }
+
+    const startIdx = filteredHead + mountedRows.length;
+    if (startIdx < filtered.length) {
+      const frag = document.createDocumentFragment();
+      for (let i = startIdx; i < filtered.length; i++) {
+        const e = filtered[i];
+        if (!e.node) {
+          e.node = rowNode(e);
+          mountedRows.push(e);
+          frag.append(e.node);
+        }
+      }
+      list.append(frag);
+    }
+    while (list.childElementCount > VIEW_ROWS) list.firstElementChild.remove();
+  }
+  if (follow && !paused) list.scrollTop = list.scrollHeight;
+  list.dataset.totalRows = String(n);
+}
+
+function renderVirtual(n) {
+  virtualActive = true;
+  fullSyncNeeded = false;
+  const vh = cachedListH > 0 ? cachedListH : (list.clientHeight || 500);
+  const vw = cachedListW > 0 ? cachedListW : (list.clientWidth || 800);
+  if (lastMeasuredWidth !== vw) lastMeasuredWidth = vw;
+
+  if (offsetsBuf.length <= n) offsetsBuf = new Float64Array(Math.max(VIEW_ROWS + 1, n + 1));
+  let totalH = 0;
+  for (let i = 0; i < n; i++) {
+    offsetsBuf[i] = totalH;
+    totalH += estimateRowHeight(filtered[filteredHead + i], vw);
+  }
+  offsetsBuf[n] = totalH;
+
+  const overscanPx = Math.max(220, Math.min(480, vh * 0.6));
+  const rowCharEst = (r) => {
+    const bl = r.bytes ? r.bytes.length : 0;
+    return isTextShown(r) ? bl : bl * 3;
+  };
+  let winStart = 0;
+  let winEnd = n - 1;
+
+  if (n === 0) {
+    winStart = 0;
+    winEnd = -1;
+  } else if (follow) {
+    // Pin to bottom: include rows filling viewport + overscan budget from the tail,
+    // bounded by BOTH row count and character budget so 4 KiB binary bursts stay < 2 ms!
+    const targetH = vh + overscanPx;
+    let accumH = 0;
+    let accumChars = 0;
+    let count = 0;
+    winEnd = n - 1;
+    winStart = n - 1;
+    while (winStart >= 0) {
+      const r = filtered[filteredHead + winStart];
+      const rh = offsetsBuf[winStart + 1] - offsetsBuf[winStart];
+      const rc = rowCharEst(r);
+      if ((count >= 1 && accumH >= targetH) || (count >= 2 && (
+        (accumH >= vh && accumChars + rc > VIRTUAL_MAX_CHARS)
+        || accumChars + rc > VIRTUAL_MAX_CHARS * 4
+        || count >= VIRTUAL_MAX_RENDER_ROWS
+      ))) {
+        winStart++;
+        break;
+      }
+      accumH += rh;
+      accumChars += rc;
+      count++;
+      if (winStart === 0) break;
+      winStart--;
+    }
+  } else {
+    const scrollTop = Math.max(0, list.scrollTop);
+    const minTop = Math.max(0, scrollTop - overscanPx);
+    const maxBot = scrollTop + vh + overscanPx;
+    // Binary search first index whose bottom >= minTop
+    let lo = 0, hi = n - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (offsetsBuf[mid + 1] < minTop) lo = mid + 1;
+      else hi = mid;
+    }
+    winStart = lo;
+    // Walk forward respecting BOTH viewport height and char/row budget
+    let accumChars = 0;
+    let count = 0;
+    winEnd = winStart;
+    while (winEnd < n) {
+      const r = filtered[filteredHead + winEnd];
+      const rc = rowCharEst(r);
+      const reachedViewport = offsetsBuf[winEnd] >= scrollTop + vh;
+      if (count >= 2 && (
+        offsetsBuf[winEnd] > maxBot
+        || (reachedViewport && accumChars + rc > VIRTUAL_MAX_CHARS)
+        || accumChars + rc > VIRTUAL_MAX_CHARS * 4
+        || count >= VIRTUAL_MAX_RENDER_ROWS
+      )) {
+        winEnd--;
+        break;
+      }
+      accumChars += rc;
+      count++;
+      if (winEnd === n - 1) break;
+      winEnd++;
+    }
+  }
+
+  const desired = [];
+  const desiredSet = new Set();
+  for (let i = winStart; i <= winEnd; i++) {
+    const r = filtered[filteredHead + i];
+    desired.push(r);
+    desiredSet.add(r);
+  }
+
+  // Update dirty mounted rows that stay in view
   if (dirtyRows.size) {
-    for (const row of dirtyRows) if (!row.gone) updateRowNode(row);
+    for (const row of dirtyRows) {
+      if (!row.gone && row.node && desiredSet.has(row)) updateRowNode(row);
+    }
     dirtyRows.clear();
   }
-  const frag = document.createDocumentFragment();
-  for (const e of pending) {
-    e.inPending = false;
-    if (!e.gone && !e.node && visible(e)) frag.append(e.node = rowNode(e));
+
+  // Fast check: mountedRows already identical to desired slice
+  let sameWindow = mountedRows.length === desired.length;
+  if (sameWindow) {
+    for (let i = 0; i < desired.length; i++) {
+      if (mountedRows[i] !== desired[i]) { sameWindow = false; break; }
+    }
   }
-  pending = [];
-  list.append(frag);
-  while (list.childElementCount > VIEW_ROWS) list.firstElementChild.remove();
-  if (follow) list.scrollTop = list.scrollHeight;
+
+  if (!sameWindow) {
+    // Incremental in-place DOM reconciliation: keep overlapping rows attached in DOM so Blink
+    // reuses their shaped glyph & layout cache instead of tearing down and re-shaping everything!
+    let overlap = false;
+    if (mountedRows.length > 0 && desired.length > 0) {
+      const firstNew = desired[0];
+      const keepIdx = mountedRows.indexOf(firstNew);
+      if (keepIdx >= 0) {
+        // Common live-tail scroll forward: remove old prefix, append new suffix in place!
+        let matches = true;
+        const sharedLen = mountedRows.length - keepIdx;
+        if (sharedLen <= desired.length) {
+          for (let i = 0; i < sharedLen; i++) {
+            if (mountedRows[keepIdx + i] !== desired[i]) { matches = false; break; }
+          }
+          if (matches) {
+            for (let i = 0; i < keepIdx; i++) {
+              const r = mountedRows[i];
+              if (r.node && typeof r.node.remove === 'function') r.node.remove();
+              r.node = null;
+            }
+            if (sharedLen < desired.length) {
+              const frag = document.createDocumentFragment();
+              for (let i = sharedLen; i < desired.length; i++) {
+                const r = desired[i];
+                if (!r.node) r.node = rowNode(r);
+                frag.append(r.node);
+              }
+              list.append(frag);
+            }
+            overlap = true;
+          }
+        }
+      }
+    }
+    if (!overlap) {
+      for (const r of mountedRows) {
+        if (!desiredSet.has(r)) {
+          if (r.node && typeof r.node.remove === 'function') r.node.remove();
+          r.node = null;
+        }
+      }
+      const frag = document.createDocumentFragment();
+      for (let i = 0; i < desired.length; i++) {
+        const r = desired[i];
+        if (!r.node) r.node = rowNode(r);
+        frag.append(r.node);
+      }
+      list.replaceChildren();
+      list.append(frag);
+    }
+    mountedRows = desired;
+  }
+
+  const topPad = n > 0 && winStart <= winEnd ? offsetsBuf[winStart] : 0;
+  const botPad = n > 0 && winStart <= winEnd ? Math.max(0, totalH - offsetsBuf[winEnd + 1]) : 0;
+  setVirtualPad(topPad, botPad);
+
+  // Batched post-mount measurement ONLY when scrolled up in history (!follow) so live streaming
+  // and follow-mode tab switches never pay a double forced synchronous layout!
+  if (!follow) {
+    const hasUnmeasured = mountedRows.some((r) => !(r._measuredH > 0 && r._measuredW === vw && r._measuredWrap === wrapLines && r._measuredView === view));
+    if (hasUnmeasured && mountedRows.length > 0 && typeof mountedRows[0].node?.offsetHeight === 'number') {
+      let scrollDelta = 0;
+      const scrollTopNow = list.scrollTop;
+      for (let i = 0; i < mountedRows.length; i++) {
+        const r = mountedRows[i];
+        if (r._measuredH > 0 && r._measuredW === vw && r._measuredWrap === wrapLines && r._measuredView === view) continue;
+        const h = r.node.offsetHeight;
+        if (h > 0) {
+          const idx = winStart + i;
+          const oldEst = offsetsBuf[idx + 1] - offsetsBuf[idx];
+          if (offsetsBuf[idx] < scrollTopNow && Math.abs(h - oldEst) > 1) {
+            scrollDelta += h - oldEst;
+          }
+          r._measuredH = h;
+          r._measuredW = vw;
+          r._measuredWrap = wrapLines;
+          r._measuredView = view;
+        }
+      }
+      if (scrollDelta !== 0) {
+        suppressScrollUntil = (typeof performance !== 'undefined' ? performance.now() : Date.now()) + 120;
+        list.scrollTop = Math.max(0, scrollTopNow + scrollDelta);
+        lastKnownScrollTop = list.scrollTop;
+      }
+    }
+  }
+
+  if (follow) {
+    suppressScrollUntil = (typeof performance !== 'undefined' ? performance.now() : Date.now()) + 120;
+    list.scrollTop = list.scrollHeight;
+    lastKnownScrollTop = list.scrollTop;
+  }
+  list.dataset.totalRows = String(n);
+}
+
+function render(force) {
+  if (!list) return;
+  if (!isTerminalVisible()) { viewDirty = true; return; }
+  if (paused && !force && !viewDirty) return;
+  viewDirty = false;
+  const n = filteredCount();
+  if (shouldVirtualize(n)) renderVirtual(n);
+  else renderDirect(n);
   notes();
 }
 
@@ -338,23 +836,50 @@ function rebuild() {
   const active = ringHead ? ring.slice(ringHead) : ring;
   ring = active;
   ringHead = 0;
-  expiredNodes = [];
   dirtyRows.clear();
-  for (const e of ring) { e.node = null; e.inPending = true; }
-  pending = ring.slice();
+  clearMounted();
+  filtered = [];
+  filteredHead = 0;
+  filteredBytes = 0;
+  for (let i = 0; i < ring.length; i++) {
+    const e = ring[i];
+    e.node = null;
+    e.inFiltered = false;
+    if (visible(e)) {
+      e.inFiltered = true;
+      filtered.push(e);
+      filteredBytes += e.bytes ? e.bytes.length : 0;
+    }
+  }
   pausedAdded = 0;
   follow = true;
-  list.replaceChildren();
-  render(true);
+  fullSyncNeeded = true;
+  viewDirty = true;
+  if (list) {
+    virtualActive = false;
+    setVirtualPad(0, 0);
+    list.replaceChildren();
+  }
+  if (isTerminalVisible()) render(true);
 }
 
 function notes() {
   const ev = $('evicted-note');
-  ev.hidden = evicted === 0;
-  ev.textContent = `较早的 ${evicted.toLocaleString('zh-CN')} 行已移出视图`;
+  if (ev) {
+    ev.hidden = evicted === 0;
+    if (evicted > 0) {
+      const t = `较早的 ${fmtCount(evicted)} 行已移出视图`;
+      if (ev.textContent !== t) ev.textContent = t;
+    }
+  }
   const pn = $('pause-note');
-  pn.hidden = !paused;
-  pn.textContent = `已暂停滚动 · 新增 ${pausedAdded.toLocaleString('zh-CN')} 行（采集继续）`;
+  if (pn) {
+    pn.hidden = !paused;
+    if (paused) {
+      const t = `已暂停滚动 · 新增 ${fmtCount(pausedAdded)} 行（采集继续）`;
+      if (pn.textContent !== t) pn.textContent = t;
+    }
+  }
 }
 
 function syncDirectionControls() {
@@ -432,12 +957,43 @@ export function applyTerminalFilter(f) {
 export function initTerminal() {
   list = $('msglist');
   list.classList.toggle('nowrap', !wrapLines);
+  const onScrollFrame = onFrame(() => {
+    if (!isTerminalVisible()) return;
+    if (shouldVirtualize(filteredCount())) renderVirtual(filteredCount());
+  });
+  list.addEventListener('wheel', (e) => {
+    if (e.deltaY < 0) follow = false;
+  }, { passive: true });
   list.addEventListener('scroll', () => {
-    follow = list.scrollHeight - list.scrollTop - list.clientHeight < 8;
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const curTop = list.scrollTop;
+    const atBottom = list.scrollHeight - curTop - list.clientHeight < 16;
+    if (now < suppressScrollUntil) {
+      // Ignore browser's async scroll event triggered by our own programmatic scrollTop pin,
+      // unless the user actively scrolled upward well away from the bottom.
+      if (curTop < lastKnownScrollTop - 60 && !atBottom) follow = false;
+      else return;
+    } else {
+      follow = atBottom;
+    }
+    lastKnownScrollTop = curTop;
+    if (shouldVirtualize(filteredCount())) onScrollFrame();
   }, { passive: true });
   // The notes above the list, the drawer and window resizes change the list height without a
   // scroll event; re-pin so that following does not silently stop.
-  new ResizeObserver(() => { if (follow && !paused) list.scrollTop = list.scrollHeight; }).observe(list);
+  new ResizeObserver((entries) => {
+    const cr = entries && entries[0] && entries[0].contentRect;
+    if (cr && cr.width > 0 && cr.height > 0) {
+      cachedListW = cr.width;
+      cachedListH = cr.height;
+    }
+    if (!isTerminalVisible()) return;
+    if (shouldVirtualize(filteredCount())) {
+      onScrollFrame();
+    } else if (follow && !paused) {
+      list.scrollTop = list.scrollHeight;
+    }
+  }).observe(list);
   $('btn-all-channels')?.addEventListener('click', () => {
     allChannelsMode = !allChannelsMode;
     pendingChannelFilter = null;
@@ -481,7 +1037,8 @@ export function initTerminal() {
       wrapLines = !wrapLines;
       wrapBtn.setAttribute('aria-pressed', String(wrapLines));
       list.classList.toggle('nowrap', !wrapLines);
-      if (follow && !paused) list.scrollTop = list.scrollHeight;
+      if (shouldVirtualize(filteredCount())) renderVirtual(filteredCount());
+      else if (follow && !paused) list.scrollTop = list.scrollHeight;
       toast(wrapLines ? '已开启到边界自动换行' : '已切换为单行横向滚动');
     });
   }
@@ -508,11 +1065,13 @@ export function initTerminal() {
   $('btn-clear').addEventListener('click', () => {
     channelStreams.clear();
     dirtyRows.clear();
-    for (let i = ringHead; i < ring.length; i++) ring[i].gone = true;
+    clearMounted();
+    for (let i = ringHead; i < ring.length; i++) { ring[i].gone = true; ring[i].inFiltered = false; }
     ring.length = 0;
     ringHead = 0;
-    pending = [];
-    expiredNodes = [];
+    filtered = [];
+    filteredHead = 0;
+    filteredBytes = 0;
     evicted = 0;
     notice('已清屏（采集继续）', 'clear');
     rebuild();
@@ -540,7 +1099,7 @@ export function initTerminal() {
     const ch = channelById(ev.channelId);
     const channelType = ch ? ch.type : '';
     const isStream = STREAM_TYPES.has(channelType);
-    const all = b64ToBytes(ev.data || '');
+    const all = eventBytes(ev);
     const incomingCount = ev.byteCount != null ? Number(ev.byteCount) : all.length;
     const peerId = ev.peerId || '';
     const operationId = ev.operationId || '';
@@ -549,23 +1108,37 @@ export function initTerminal() {
 
     if (canCoalesce(prev, ch, ev, channelType, tsBig, all, incomingCount, peerId, operationId)) {
       const stream = getStream(ev.channelId, ev.direction, peerId);
-      const chunkText = decodeStreamChunk(stream, all, all);
-      prev.bytes = concatBytes(prev.bytes, all);
+      stream.carry = nextUtf8Carry(stream.carry, all);
+      appendRowBytes(prev, all);
       prev.byteCount += incomingCount;
-      prev.streamText = (prev.streamText || '') + chunkText;
+      if (prev.inFiltered) filteredBytes += all.length;
+      prev._lazyStream = true;
+      prev.rawStreamText = undefined;
+      prev._textParts = null;
+      prev._fmtText = undefined;
+      prev._hexText = undefined;
+      prev._textView = undefined;
+      prev._isBin = undefined;
+      prev._nlCount = undefined;
+      prev._measuredH = 0;
       prev.lastTs = tsBig;
       if (prev.byteCount >= MAX_ROW_BYTES || (channelType === 'jlinkRtt' && all.length > 0 && all[all.length - 1] === 0x0a)) {
         prev.sealed = true;
       }
       stream.lastRow = prev;
       if (!paused) {
-        if (prev.node) {
-          dirtyRows.add(prev);
-          flush();
-        } else if (!prev.inPending && visible(prev)) {
-          prev.inPending = true;
-          pending.push(prev);
-          flush();
+        if (prev.inFiltered) {
+          if (prev.node) dirtyRows.add(prev);
+          viewDirty = true;
+          if (isTerminalVisible()) flush();
+          else fullSyncNeeded = true;
+        } else if (visible(prev)) {
+          prev.inFiltered = true;
+          filtered.push(prev);
+          filteredBytes += prev.bytes.length;
+          viewDirty = true;
+          if (isTerminalVisible()) flush();
+          else fullSyncNeeded = true;
         }
       }
       return;
@@ -586,11 +1159,13 @@ export function initTerminal() {
         const row = {
           kind: 'data', ts: ev.timestampUs, lastTs: tsBig, channelId: ev.channelId, channelType,
           direction: ev.direction, peerId, operationId, where: whereText,
-          byteCount: fullTail.length, truncated: false, bytes: new Uint8Array(shownSlice),
+          byteCount: fullTail.length, truncated: false, bytes: shownSlice,
           sealed: !isLastShown || fullTail.length >= MAX_ROW_BYTES,
-          inPending: false,
+          inFiltered: false,
+          _lazyStream: true,
+          _prevCarry: stream.carry,
         };
-        row.streamText = decodeStreamChunk(stream, row.bytes, fullTail);
+        stream.carry = nextUtf8Carry(stream.carry, fullTail);
         stream.lastRow = row;
         push(row);
       }
@@ -603,11 +1178,13 @@ export function initTerminal() {
       direction: ev.direction, peerId, operationId, where: where(ev),
       byteCount: incomingCount, truncated: !!ev.truncated, bytes: shownBytes,
       sealed: !isStream || !!ev.truncated || incomingCount !== shownBytes.length || shownBytes.length >= MAX_ROW_BYTES,
-      inPending: false,
+      inFiltered: false,
     };
     if (isStream) {
       const stream = getStream(ev.channelId, ev.direction, peerId);
-      row.streamText = decodeStreamChunk(stream, shownBytes, all);
+      row._lazyStream = true;
+      row._prevCarry = stream.carry;
+      stream.carry = nextUtf8Carry(stream.carry, all);
       stream.lastRow = row;
     }
     push(row);
@@ -642,6 +1219,36 @@ export function initTerminal() {
   });
   on('selection', selectChannelFilter);
   on('channelActivate', selectChannelFilter);
+  on('viewChanged', (v) => {
+    if (v === 'terminal') {
+      lastLiveRenderMs = 0; // instant 0ms render on tab switch!
+      if (liveRenderTimer) { clearTimeout(liveRenderTimer); liveRenderTimer = 0; }
+      if (viewDirty) flush();
+      else if (follow && !paused && list && typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => {
+          if (follow && !paused && isTerminalVisible() && list) {
+            suppressScrollUntil = (typeof performance !== 'undefined' ? performance.now() : Date.now()) + 120;
+            list.scrollTop = list.scrollHeight;
+            lastKnownScrollTop = list.scrollTop;
+          }
+        });
+      }
+    } else {
+      if (liveRenderTimer) { clearTimeout(liveRenderTimer); liveRenderTimer = 0; }
+      if (list && virtualActive && mountedRows.length > 0) {
+        clearMounted();
+        virtualActive = false;
+        setVirtualPad(0, 0);
+        list.replaceChildren();
+        viewDirty = true;
+      }
+    }
+  });
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && isTerminalVisible() && viewDirty) flush();
+    });
+  }
   on('project', (ev) => {
     if (ev.cause === 'load' || ev.instanceChanged || ev.projectChanged) {
       pendingChannelFilter = null;

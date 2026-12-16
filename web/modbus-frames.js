@@ -12,6 +12,13 @@ const total = new Map(); // channelId -> frames received (for the 移出视图 n
 
 const visible = (f) => f.channelId === S.selectedChannelId || f.channelId === '*';
 const nowUs = () => BigInt(Date.now()) * 1000n;
+let viewDirty = true;
+
+function isModbusVisible() {
+  if (typeof document === 'undefined' || document.hidden) return false;
+  const v = $('view-modbus');
+  return !v || !v.hidden;
+}
 
 function node(f) {
   const t = el('span', { class: 't mono', text: fmtTime(f.timestampUs) });
@@ -42,7 +49,11 @@ function note() {
 }
 
 const flush = onFrame(() => {
+  if (!isModbusVisible()) { viewDirty = true; return; }
+  viewDirty = false;
   const ol = $('mb-frames');
+  if (!ol) return;
+  if (!pending.length) { note(); return; }
   const atBottom = ol.scrollHeight - ol.scrollTop - ol.clientHeight < 8;
   const frag = document.createDocumentFragment();
   for (const f of pending) if (visible(f)) frag.append(node(f));
@@ -58,13 +69,15 @@ function push(f) {
   if (ring.length > KEEP * 1.25) ring = ring.slice(-KEEP);
   pending.push(f);
   if (pending.length > SHOW * 2) pending = pending.slice(-SHOW * 2);
-  flush();
+  if (isModbusVisible()) flush();
+  else viewDirty = true;
 }
 
 function rebuild() {
   $('mb-frames').replaceChildren();
   pending = ring.filter(visible).slice(-SHOW);
-  flush();
+  if (isModbusVisible()) flush();
+  else viewDirty = true;
 }
 
 export function initModbusFrames() {
@@ -74,6 +87,7 @@ export function initModbusFrames() {
   });
   on('gap', () => push({ channelId: '*', timestampUs: nowUs(), notice: '事件缺口：期间的帧记录未补回' }));
   on('selection', rebuild);
+  on('viewChanged', (v) => { if (v === 'modbus' && viewDirty) flush(); });
   const expBtn = $('btn-export-frames');
   if (expBtn) {
     expBtn.addEventListener('click', () => {

@@ -67,14 +67,18 @@ export function totalErrors() {
   return sum;
 }
 
+const FRAME_RING_CAP = 5000;
+
 export function channelFrameRate(id) {
-  const arr = S.frameStamps.get(id);
-  if (!arr || !arr.length) return 0;
+  const r = S.frameStamps.get(id);
+  if (!r || !r.count) return 0;
   const cutoff = Date.now() - 60000;
-  let i = 0;
-  while (i < arr.length && arr[i] < cutoff) i++;
-  if (i > 0) arr.splice(0, i);
-  return arr.length;
+  const { buf } = r;
+  while (r.count > 0 && buf[r.head] < cutoff) {
+    r.head = (r.head + 1) % FRAME_RING_CAP;
+    r.count--;
+  }
+  return r.count;
 }
 
 function recordError(channelId) {
@@ -85,11 +89,15 @@ function recordError(channelId) {
 
 function recordFrameStamp(channelId) {
   if (!channelId) return;
-  let arr = S.frameStamps.get(channelId);
-  if (!arr) { arr = []; S.frameStamps.set(channelId, arr); }
-  const now = Date.now();
-  arr.push(now);
-  if (arr.length > 5000) arr.splice(0, arr.length - 5000);
+  let r = S.frameStamps.get(channelId);
+  if (!r) {
+    r = { buf: new Float64Array(FRAME_RING_CAP), head: 0, count: 0 };
+    S.frameStamps.set(channelId, r);
+  }
+  const idx = (r.head + r.count) % FRAME_RING_CAP;
+  r.buf[idx] = Date.now();
+  if (r.count < FRAME_RING_CAP) r.count++;
+  else r.head = (r.head + 1) % FRAME_RING_CAP;
 }
 
 // Called once per second from app.js (never auto-started at import time so Node tests exit cleanly).

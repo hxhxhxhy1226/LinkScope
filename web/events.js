@@ -13,6 +13,7 @@ let source = null;
 let attempt = 0;
 let retryTimer = 0;
 let watchdog = 0;
+let lastActivityAt = 0;
 let stopped = true;
 let generation = 0;
 let handlers = { onExpired() {}, onShutdown() {}, onSnapshot() {} };
@@ -35,6 +36,7 @@ export function stopEvents() {
 
 function closeSource() {
   clearTimeout(watchdog);
+  watchdog = 0;
   if (source) { source.close(); source = null; }
 }
 
@@ -52,9 +54,19 @@ function drop() {
   scheduleRetry(connect);
 }
 
-function armWatchdog(src) {
+function scheduleWatchdog(src, delayMs) {
   clearTimeout(watchdog);
-  watchdog = setTimeout(() => { if (source === src) drop(); }, WATCHDOG_MS);
+  watchdog = setTimeout(() => {
+    if (source !== src) return;
+    const elapsed = Date.now() - lastActivityAt;
+    if (elapsed >= WATCHDOG_MS) drop();
+    else scheduleWatchdog(src, Math.max(50, WATCHDOG_MS - elapsed));
+  }, delayMs);
+}
+
+function armWatchdog(src) {
+  lastActivityAt = Date.now();
+  if (!watchdog) scheduleWatchdog(src, WATCHDOG_MS);
 }
 
 function parse(raw) {

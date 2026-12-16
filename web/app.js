@@ -113,11 +113,13 @@ function applyAccent(accent, persist = false) {
       b.setAttribute('aria-pressed', String(sel));
     }
   }
+  emit('themeChanged', effectiveDark() ? 'dark' : 'light');
 }
 
 function updatePagebar(view = activeView) {
   const meta = PAGEBAR_META[view] || PAGEBAR_META.terminal;
-  if (document.body && document.body.dataset) document.body.dataset.view = view;
+  const bar = $('pagebar');
+  if (bar) bar.classList.toggle('pagebar-desktop-hide', view === 'terminal' || view === 'can');
   const title = $('pb-title');
   const sub = $('pb-sub');
   if (title) title.textContent = meta.title;
@@ -213,8 +215,11 @@ function show(view, moveFocus) {
   if (!VIEWS.includes(view)) return;
   activeView = view;
   for (const v of VIEWS) {
-    $(`view-${v}`).hidden = v !== view;
-    if (v === view) $(`nav-${v}`).setAttribute('aria-current', 'page'); else $(`nav-${v}`).removeAttribute('aria-current');
+    const node = $(`view-${v}`);
+    const hide = v !== view;
+    node.hidden = hide;
+    if ('inert' in node) node.inert = hide;
+    if (!hide) $(`nav-${v}`).setAttribute('aria-current', 'page'); else $(`nav-${v}`).removeAttribute('aria-current');
   }
   updatePagebar(view);
   emit('viewChanged', view);

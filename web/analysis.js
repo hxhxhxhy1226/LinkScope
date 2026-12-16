@@ -13,9 +13,19 @@ const DIR_TEXT = { both: '双向', rx: '只看接收 RX', tx: '只看发送 TX' 
 const PROTOCOL = { rtu: 'modbusRtu', tcp: 'modbusTcp' };
 const PROTOCOL_TEXT = { modbusRtu: 'Modbus RTU', modbusTcp: 'Modbus TCP' };
 const counterRows = new Map(); // channelId -> {tr, cells, typeIco, nameTxt, dot, ico, st, renderedType}
+let chartDom = null; // cached persistent SVG nodes for zero-rebuild updates
+let chartDirty = true;
+let countersDirty = true;
 
 const list = (k) => (S.project && Array.isArray(S.project[k]) ? S.project[k] : []);
 const setText = (n, t) => { if (n && n.textContent !== t) n.textContent = t; };
+const setClass = (n, c) => { if (n && n.className !== c) n.className = c; };
+
+function isAnalysisVisible() {
+  if (typeof document === 'undefined' || document.hidden) return false;
+  const v = $('view-analysis');
+  return !v || !v.hidden;
+}
 
 function svgNode(tag, attrs = {}, ...children) {
   const node = typeof document.createElementNS === 'function'
@@ -26,8 +36,10 @@ function svgNode(tag, attrs = {}, ...children) {
   return node;
 }
 
-// ---- Real-time 60s RX/TX Throughput SVG Chart (pure DOM, zero innerHTML) ----
+// ---- Real-time 60s RX/TX Throughput SVG Chart (pure DOM, zero innerHTML, persistent SVG nodes) ----
 const renderChart = onFrame(() => {
+  if (!isAnalysisVisible()) { chartDirty = true; return; }
+  chartDirty = false;
   const svg = $('an-chart');
   if (!svg) return;
   const rxArr = (S.throughput && S.throughput.rx) || [];
@@ -60,33 +72,42 @@ const renderChart = onFrame(() => {
 
   const rxPts = toPoints(rxSeries);
   const txPts = toPoints(txSeries);
-
-  const defs = svgNode('defs', {},
-    svgNode('linearGradient', { id: 'an-grad-rx', x1: '0', y1: '0', x2: '0', y2: '1' },
-      svgNode('stop', { offset: '0%', 'stop-color': 'var(--rx)', 'stop-opacity': '0.22' }),
-      svgNode('stop', { offset: '100%', 'stop-color': 'var(--rx)', 'stop-opacity': '0' })),
-    svgNode('linearGradient', { id: 'an-grad-tx', x1: '0', y1: '0', x2: '0', y2: '1' },
-      svgNode('stop', { offset: '0%', 'stop-color': 'var(--tx)', 'stop-opacity': '0.18' }),
-      svgNode('stop', { offset: '100%', 'stop-color': 'var(--tx)', 'stop-opacity': '0' })));
-
-  const gridLines = [0.25, 0.5, 0.75].map((f) => {
-    const y = (H - P - (H - 2 * P) * f).toFixed(1);
-    return svgNode('line', { x1: P, y1: y, x2: W - P, y2: y, stroke: 'var(--line)', 'stroke-dasharray': '3 5' });
-  });
-
   const lastRx = rxPts[rxPts.length - 1];
   const lastTx = txPts[txPts.length - 1];
 
-  svg.replaceChildren(
-    defs,
-    ...gridLines,
-    svgNode('path', { d: areaPath(rxPts), fill: 'url(#an-grad-rx)' }),
-    svgNode('path', { d: areaPath(txPts), fill: 'url(#an-grad-tx)' }),
-    svgNode('path', { d: linePath(rxPts), fill: 'none', stroke: 'var(--rx)', 'stroke-width': '2.2', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }),
-    svgNode('path', { d: linePath(txPts), fill: 'none', stroke: 'var(--tx)', 'stroke-width': '2', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', opacity: '0.86' }),
-    svgNode('circle', { cx: lastRx[0].toFixed(1), cy: lastRx[1].toFixed(1), r: '4', fill: 'var(--rx)', stroke: 'var(--panel)', 'stroke-width': '2' }),
-    svgNode('circle', { cx: lastTx[0].toFixed(1), cy: lastTx[1].toFixed(1), r: '3.5', fill: 'var(--tx)', stroke: 'var(--panel)', 'stroke-width': '2' }),
-  );
+  if (!chartDom || chartDom.svg !== svg || !svg.children || svg.children.length < 6) {
+    const defs = svgNode('defs', {},
+      svgNode('linearGradient', { id: 'an-grad-rx', x1: '0', y1: '0', x2: '0', y2: '1' },
+        svgNode('stop', { offset: '0%', 'stop-color': 'var(--rx)', 'stop-opacity': '0.22' }),
+        svgNode('stop', { offset: '100%', 'stop-color': 'var(--rx)', 'stop-opacity': '0' })),
+      svgNode('linearGradient', { id: 'an-grad-tx', x1: '0', y1: '0', x2: '0', y2: '1' },
+        svgNode('stop', { offset: '0%', 'stop-color': 'var(--tx)', 'stop-opacity': '0.18' }),
+        svgNode('stop', { offset: '100%', 'stop-color': 'var(--tx)', 'stop-opacity': '0' })));
+
+    const gridLines = [0.25, 0.5, 0.75].map((f) => {
+      const y = (H - P - (H - 2 * P) * f).toFixed(1);
+      return svgNode('line', { x1: P, y1: y, x2: W - P, y2: y, stroke: 'var(--line)', 'stroke-dasharray': '3 5' });
+    });
+
+    const areaRx = svgNode('path', { fill: 'url(#an-grad-rx)' });
+    const areaTx = svgNode('path', { fill: 'url(#an-grad-tx)' });
+    const lineRx = svgNode('path', { fill: 'none', stroke: 'var(--rx)', 'stroke-width': '2.2', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' });
+    const lineTx = svgNode('path', { fill: 'none', stroke: 'var(--tx)', 'stroke-width': '2', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', opacity: '0.86' });
+    const dotRx = svgNode('circle', { r: '4', fill: 'var(--rx)', stroke: 'var(--panel)', 'stroke-width': '2' });
+    const dotTx = svgNode('circle', { r: '3.5', fill: 'var(--tx)', stroke: 'var(--panel)', 'stroke-width': '2' });
+
+    svg.replaceChildren(defs, ...gridLines, areaRx, areaTx, lineRx, lineTx, dotRx, dotTx);
+    chartDom = { svg, areaRx, areaTx, lineRx, lineTx, dotRx, dotTx };
+  }
+
+  chartDom.areaRx.setAttribute('d', areaPath(rxPts));
+  chartDom.areaTx.setAttribute('d', areaPath(txPts));
+  chartDom.lineRx.setAttribute('d', linePath(rxPts));
+  chartDom.lineTx.setAttribute('d', linePath(txPts));
+  chartDom.dotRx.setAttribute('cx', lastRx[0].toFixed(1));
+  chartDom.dotRx.setAttribute('cy', lastRx[1].toFixed(1));
+  chartDom.dotTx.setAttribute('cx', lastTx[0].toFixed(1));
+  chartDom.dotTx.setAttribute('cy', lastTx[1].toFixed(1));
 });
 
 // ---- KPI summary & counters (updated in place; no focusable content) ----
@@ -109,6 +130,8 @@ function counterRow() {
 }
 
 const renderCounters = onFrame(() => {
+  if (!isAnalysisVisible()) { countersDirty = true; return; }
+  countersDirty = false;
   const body = $('an-counters');
   const all = channels();
   for (const [id, r] of counterRows) if (!channelById(id)) { r.tr.remove(); counterRows.delete(id); }
@@ -145,13 +168,13 @@ const renderCounters = onFrame(() => {
     else if (sv.state === 'error') errorStateCount++;
 
     setText(r.nameTxt, channelName(ch));
-    r.dot.className = `dot dot-${sv.state}`;
+    setClass(r.dot, `dot dot-${sv.state}`);
     setText(r.ico, sv.icon);
-    r.ico.className = `ico sr-only st-${sv.state}`;
+    setClass(r.ico, `ico sr-only st-${sv.state}`);
     setText(r.st, sv.text);
     [rxB, txB, rxE, txE].forEach((v, k) => setText(r.cells[k + 2], fmtCount(v)));
     setText(r.cells[6], fmtCount(errs));
-    r.cells[6].className = errs ? 'num mono st-error' : 'num mono';
+    setClass(r.cells[6], errs ? 'num mono st-error' : 'num mono');
   });
 
   const obsErrs = totalErrors();
@@ -253,9 +276,34 @@ async function setParser(ch, protocol, box) {
 
 export function initAnalysis() {
   $('form-filter').addEventListener('submit', addFilter);
-  on('counters', () => { renderCounters(); renderChart(); });
-  on('runtime', renderCounters);
-  on('metrics', () => { renderCounters(); renderChart(); });
+  on('counters', () => {
+    if (!isAnalysisVisible()) { countersDirty = true; chartDirty = true; return; }
+    renderCounters();
+    renderChart();
+  });
+  on('runtime', () => {
+    if (!isAnalysisVisible()) { countersDirty = true; return; }
+    renderCounters();
+  });
+  on('metrics', () => {
+    if (!isAnalysisVisible()) { countersDirty = true; chartDirty = true; return; }
+    renderCounters();
+    renderChart();
+  });
+  on('viewChanged', (v) => {
+    if (v === 'analysis') {
+      if (countersDirty) renderCounters();
+      if (chartDirty) renderChart();
+    }
+  });
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && isAnalysisVisible()) {
+        if (countersDirty) renderCounters();
+        if (chartDirty) renderChart();
+      }
+    });
+  }
   on('project', () => { renderCounters(); renderChart(); renderFilterForm(); renderFilters(); renderParsers(); });
   renderCounters();
   renderChart();

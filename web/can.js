@@ -367,6 +367,62 @@ function renderHeaderAndCards(ch, rt, st) {
   cards.replaceChildren(...nodes);
 }
 
+const CAN_VIRTUAL_ROW_H = 28;
+const CAN_VIRTUAL_MIN_ROWS = 80;
+let canVirtualStart = -1;
+let canVirtualEnd = -1;
+let canViewDirty = true;
+let canSuppressScrollUntil = 0;
+let canLastVTop = '';
+let canLastVBot = '';
+
+function setCanVirtualPad(list, topPx, botPx) {
+  if (!list || !list.style) return;
+  const topStr = topPx > 0 ? `${Math.round(topPx)}px` : '0px';
+  const botStr = botPx > 0 ? `${Math.round(botPx)}px` : '0px';
+  if (canLastVTop !== topStr) {
+    canLastVTop = topStr;
+    if (typeof list.style.setProperty === 'function') list.style.setProperty('--v-top', topStr);
+    else list.style['--v-top'] = topStr;
+  }
+  if (canLastVBot !== botStr) {
+    canLastVBot = botStr;
+    if (typeof list.style.setProperty === 'function') list.style.setProperty('--v-bot', botStr);
+    else list.style['--v-bot'] = botStr;
+  }
+}
+
+function isCanVisible() {
+  if (typeof document === 'undefined' || document.hidden) return false;
+  const v = $('view-can');
+  return !v || !v.hidden;
+}
+
+function renderVirtualCanRows(list) {
+  const n = visibleCache.length;
+  const vh = list.clientHeight || 400;
+  const totalH = n * CAN_VIRTUAL_ROW_H;
+  const overscan = 16;
+  let winStart, winEnd;
+  if (autoScroll && followScroll && !paused) {
+    const visibleCount = Math.ceil(vh / CAN_VIRTUAL_ROW_H) + overscan;
+    winEnd = n - 1;
+    winStart = Math.max(0, n - visibleCount);
+  } else {
+    const st = Math.max(0, list.scrollTop);
+    winStart = Math.max(0, Math.floor(st / CAN_VIRTUAL_ROW_H) - overscan);
+    winEnd = Math.min(n - 1, Math.ceil((st + vh) / CAN_VIRTUAL_ROW_H) + overscan);
+  }
+  const frag = document.createDocumentFragment();
+  for (let i = winStart; i <= winEnd; i++) frag.append(makeCanRowNode(visibleCache[i], mergeMode));
+  list.replaceChildren(frag);
+  const topPad = winStart * CAN_VIRTUAL_ROW_H;
+  const botPad = Math.max(0, totalH - (winEnd + 1) * CAN_VIRTUAL_ROW_H);
+  setCanVirtualPad(list, topPad, botPad);
+  canVirtualStart = winStart;
+  canVirtualEnd = winEnd;
+}
+
 function renderTable(ch, st) {
   const list = $('can-frame-list');
   if (!list) return;
@@ -387,27 +443,43 @@ function renderTable(ch, st) {
   const canAppendOnly = !tableNeedsRebuild && !mergeMode && sameChannel && renderedMerge === mergeMode && raw.length >= renderedRowsCount;
 
   if (canAppendOnly) {
-    const frag = document.createDocumentFragment();
-    let added = 0;
     for (let i = renderedRowsCount; i < raw.length; i++) {
       const r = raw[i];
-      if (matchesCanFilter(r, filter)) {
-        visibleCache.push(r);
-        frag.append(makeCanRowNode(r, false));
-        added++;
-      }
+      if (matchesCanFilter(r, filter)) visibleCache.push(r);
     }
-    if (added > 0) list.append(frag);
-    renderedRowsCount = raw.length;
   } else {
     visibleCache = computeCanDisplayRows(raw, filter, mergeMode);
-    const frag = document.createDocumentFragment();
-    for (const r of visibleCache) frag.append(makeCanRowNode(r, mergeMode));
-    list.replaceChildren(frag);
     renderedChannelId = ch.id;
     renderedMerge = mergeMode;
-    renderedRowsCount = raw.length;
     tableNeedsRebuild = false;
+  }
+
+  const useVirtual = list.clientHeight > 0 && visibleCache.length > CAN_VIRTUAL_MIN_ROWS;
+  if (useVirtual) {
+    renderVirtualCanRows(list);
+    renderedRowsCount = raw.length;
+  } else {
+    setCanVirtualPad(list, 0, 0);
+    canVirtualStart = -1;
+    canVirtualEnd = -1;
+    if (canAppendOnly && list.childElementCount === visibleCache.length - (raw.length - renderedRowsCount)) {
+      const frag = document.createDocumentFragment();
+      let added = 0;
+      for (let i = renderedRowsCount; i < raw.length; i++) {
+        const r = raw[i];
+        if (matchesCanFilter(r, filter)) {
+          frag.append(makeCanRowNode(r, false));
+          added++;
+        }
+      }
+      if (added > 0) list.append(frag);
+      renderedRowsCount = raw.length;
+    } else {
+      const frag = document.createDocumentFragment();
+      for (const r of visibleCache) frag.append(makeCanRowNode(r, mergeMode));
+      list.replaceChildren(frag);
+      renderedRowsCount = raw.length;
+    }
   }
 
   setText($('can-table-stats'), mergeMode
@@ -415,6 +487,7 @@ function renderTable(ch, st) {
     : (visibleCache.length === raw.length ? `${raw.length} 帧` : `显示 ${visibleCache.length} / ${raw.length} 帧`));
 
   if (autoScroll && followScroll && !paused) {
+    canSuppressScrollUntil = (typeof performance !== 'undefined' ? performance.now() : Date.now()) + 120;
     list.scrollTop = list.scrollHeight;
   }
 }
@@ -772,6 +845,8 @@ function renderComposer(ch, rt, st) {
 }
 
 const render = onFrame(() => {
+  if (!isCanVisible()) { canViewDirty = true; return; }
+  canViewDirty = false;
   const ch = channelById(S.selectedChannelId);
   const empty = $('can-empty-state');
   const ws = $('can-workspace');
@@ -1940,11 +2015,22 @@ export function initCan() {
     if (!ch || !visibleCache.length) { toast('暂无可导出的 CAN 帧数据'); return; }
     downloadTextFile(`${channelName(ch).replace(/[^\w\u4e00-\u9fa5-]+/g, '_')}_can_frames.txt`, formatCanTxt(visibleCache, mergeMode));
   });
+  const onCanScroll = onFrame(() => {
+    const list = $('can-frame-list');
+    if (!list || !isCanVisible()) return;
+    if (list.clientHeight > 0 && visibleCache.length > CAN_VIRTUAL_MIN_ROWS) {
+      renderVirtualCanRows(list);
+    }
+  });
   $('can-frame-list')?.addEventListener('scroll', () => {
     const list = $('can-frame-list');
     if (!list) return;
-    followScroll = list.scrollHeight - list.scrollTop - list.clientHeight < 24;
-  });
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 24;
+    if (now < canSuppressScrollUntil && !atBottom) return;
+    followScroll = atBottom;
+    if (list.clientHeight > 0 && visibleCache.length > CAN_VIRTUAL_MIN_ROWS) onCanScroll();
+  }, { passive: true });
 
   // Bottom composer controls (Single + Group)
   $('can-btn-fold')?.addEventListener('click', () => toggleFold(!folded, true));
@@ -2302,7 +2388,7 @@ export function initCan() {
     if (txTask && sendLock()) stopCanTx(sendLock());
     render();
   });
-  on('viewChanged', () => render());
+  on('viewChanged', (v) => { if (v === 'can') render(); });
 
   render();
 }

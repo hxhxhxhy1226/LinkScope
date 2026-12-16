@@ -12,7 +12,13 @@ export function big(v) {
   if (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0) return BigInt(v);
   return typeof v === 'string' && /^\d+$/.test(v) ? BigInt(v) : 0n;
 }
-export const fmtCount = (v) => big(v).toLocaleString('zh-CN');
+const ZH_NUM = typeof Intl !== 'undefined' && typeof Intl.NumberFormat === 'function'
+  ? new Intl.NumberFormat('zh-CN')
+  : null;
+export const fmtCount = (v) => {
+  const n = big(v);
+  return ZH_NUM ? ZH_NUM.format(n) : n.toLocaleString('zh-CN');
+};
 export function fmtBytes(v) {
   const n = big(v);
   if (n >= 1048576n) return `${(Number(n) / 1048576).toFixed(2)} MB`;
@@ -73,11 +79,35 @@ export function parseBase64(text) {
   if (bytesToB64(bytes) !== text) return { error: 'Base64 无效：末组含非零的多余位' };
   return { bytes };
 }
+const EMPTY_BYTES = new Uint8Array(0);
+const HAS_FROM_BASE64 = typeof Uint8Array.fromBase64 === 'function';
+
 export function b64ToBytes(b64) {
+  if (!b64) return EMPTY_BYTES;
+  if (HAS_FROM_BASE64) return Uint8Array.fromBase64(b64);
   const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  const n = bin.length;
+  const out = new Uint8Array(n);
+  let i = 0;
+  const n4 = n & ~3;
+  for (; i < n4; i += 4) {
+    out[i] = bin.charCodeAt(i);
+    out[i + 1] = bin.charCodeAt(i + 1);
+    out[i + 2] = bin.charCodeAt(i + 2);
+    out[i + 3] = bin.charCodeAt(i + 3);
+  }
+  for (; i < n; i++) out[i] = bin.charCodeAt(i);
   return out;
+}
+
+// Decodes an SSE data event's Base64 payload once and caches the Uint8Array across subscribers
+// (e.g. terminal.js and waveform.js share one decode instead of decoding twice).
+export function eventBytes(ev) {
+  if (!ev || !ev.data) return EMPTY_BYTES;
+  if (ev._bytes instanceof Uint8Array) return ev._bytes;
+  const bytes = b64ToBytes(ev.data);
+  ev._bytes = bytes;
+  return bytes;
 }
 export function bytesToB64(bytes) {
   let s = '';

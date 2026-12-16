@@ -22,7 +22,58 @@ const peerSel = new Map();  // channelId -> peerId chosen by the user (never aut
 const posting = new Set();
 
 const setText = (node, t) => { if (node && node.textContent !== t) node.textContent = t; };
-const render = onFrame(() => { renderList(); renderStatus(); renderStatStripAndFooter(); refocusAfterDelete(); });
+const setClass = (node, c) => { if (node && node.className !== c) node.className = c; };
+const COUNTER_THROTTLE_MS = 100;
+let lastCounterPaintMs = 0;
+let counterTimer = 0;
+
+function flushCountersOnly() {
+  const all = channels();
+  for (let i = 0; i < all.length; i++) {
+    const ch = all[i];
+    const it = items.get(ch.id);
+    if (!it) continue;
+    const c = S.counters.get(ch.id) || {};
+    setText(it.framesVal, fmtCount(big(c.rxEvents) + big(c.txEvents)));
+  }
+  const ch = channelById(S.selectedChannelId);
+  const counterNode = $('st-counters');
+  if (counterNode && ch) {
+    const c = S.counters.get(ch.id);
+    if ($('st-rx') && $('st-tx')) {
+      setText($('st-rx'), fmtCount(c && c.rxBytes));
+      setText($('st-tx'), fmtCount(c && c.txBytes));
+    } else {
+      setText(counterNode, `RX ${fmtCount(c && c.rxBytes)} B · TX ${fmtCount(c && c.txBytes)} B`);
+    }
+  }
+  renderStatStripAndFooter();
+}
+
+const renderCountersFrame = onFrame(() => {
+  const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  if (lastCounterPaintMs === 0 || now - lastCounterPaintMs >= COUNTER_THROTTLE_MS) {
+    lastCounterPaintMs = now;
+    if (counterTimer) { clearTimeout(counterTimer); counterTimer = 0; }
+    flushCountersOnly();
+  } else if (!counterTimer) {
+    counterTimer = setTimeout(() => {
+      counterTimer = 0;
+      lastCounterPaintMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      flushCountersOnly();
+    }, COUNTER_THROTTLE_MS);
+    if (counterTimer && typeof counterTimer.unref === 'function') counterTimer.unref();
+  }
+});
+
+const render = onFrame(() => {
+  lastCounterPaintMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  if (counterTimer) { clearTimeout(counterTimer); counterTimer = 0; }
+  renderList();
+  renderStatus();
+  renderStatStripAndFooter();
+  refocusAfterDelete();
+});
 
 function renderTypeIcon(box, chType) {
   box.replaceChildren(svgEl('0 0 24 24', TYPE_ICON_SHAPES[chType] || TYPE_ICON_SHAPES.serial));
@@ -92,14 +143,18 @@ function renderList() {
     const sv = stateView(ch, runtime(ch.id));
     const c = S.counters.get(ch.id) || {};
     const totalFrames = big(c.rxEvents) + big(c.txEvents);
-    it.btn.className = `chan ch-card card-${sv.state}`;
-    it.btn.title = `${channelName(ch)} · ${TYPE_TEXT[ch.type] || ch.type} · ${sv.text}`;
-    it.dot.className = `st-dot dot-${sv.state}`;
+    setClass(it.btn, `chan ch-card card-${sv.state}`);
+    const title = `${channelName(ch)} · ${TYPE_TEXT[ch.type] || ch.type} · ${sv.text}`;
+    if (it.btn.title !== title) it.btn.title = title;
+    setClass(it.dot, `st-dot dot-${sv.state}`);
     setText(it.nm, channelName(ch));
     setText(it.params, channelSummary(ch) || TYPE_TEXT[ch.type] || ch.type);
     setText(it.framesVal, fmtCount(totalFrames));
-    if (ch.id === S.selectedChannelId) it.btn.setAttribute('aria-current', 'true');
-    else it.btn.removeAttribute('aria-current');
+    if (ch.id === S.selectedChannelId) {
+      if (it.btn.getAttribute('aria-current') !== 'true') it.btn.setAttribute('aria-current', 'true');
+    } else if (it.btn.getAttribute('aria-current') !== null) {
+      it.btn.removeAttribute('aria-current');
+    }
   });
   $('channel-empty').hidden = all.length > 0;
 }
@@ -254,7 +309,7 @@ function renderStatStripAndFooter() {
     if (rt && rt.state === 'running') online++;
   }
   const footDot = $('foot-dot');
-  if (footDot) footDot.className = `dot ${online ? 'dot-running' : ''}`;
+  if (footDot) setClass(footDot, `dot ${online ? 'dot-running' : ''}`);
   setText($('foot-online'), `${online} 个通道在线`);
   setText($('foot-rx'), fmtCount(totRx));
   setText($('foot-tx'), fmtCount(totTx));
@@ -378,6 +433,7 @@ export function initChannels() {
     if (e.target.value) peerSel.set(S.selectedChannelId, e.target.value); else peerSel.delete(S.selectedChannelId);
     emit('peerSelect', S.selectedChannelId);
   });
-  for (const t of ['project', 'runtime', 'selection', 'sync', 'counters', 'metrics']) on(t, render);
+  for (const t of ['project', 'runtime', 'selection', 'sync', 'metrics']) on(t, render);
+  on('counters', renderCountersFrame);
   render();
 }

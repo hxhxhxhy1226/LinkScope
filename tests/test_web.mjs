@@ -1203,3 +1203,63 @@ await test('J-Link target device picker searches catalog, filters and populates 
 
   await get('ch-cancel').fire('click');
 });
+
+await test('Hidden terminal defers DOM work, virtualizes 2000 x 4KiB binary bursts, and preserves lazy UTF-8 carry on switch', async () => {
+  const priorRaf = globalThis.requestAnimationFrame;
+  globalThis.requestAnimationFrame = (fn) => { fn(); return 1; };
+  const ml = get('msglist');
+  const prevViewHidden = get('view-terminal').hidden;
+  const prevCH = ml.clientHeight;
+  const prevCW = ml.clientWidth;
+  const rttCh = { id: 'rtt-virt', displayName: 'RTT Virt', type: 'jlinkRtt', settings: { mode: 'bridge', host: '127.0.0.1', port: 19021 } };
+  S.project.channels.push(rttCh);
+  S.channelMap = new Map(S.project.channels.map((c) => [c.id, c]));
+  S.runtimes.set(rttCh.id, { state: 'running', peers: [] });
+  try {
+    select(rttCh.id);
+    await get('btn-clear').fire('click');
+    // Simulate real browser viewport size and switch away from terminal (hidden)
+    ml.clientWidth = 960;
+    ml.clientHeight = 540;
+    ml.scrollTop = 0;
+    ml.scrollHeight = 540;
+    get('view-terminal').hidden = true;
+    ml.replaceChildren();
+
+    const payload4k = new Uint8Array(4096);
+    for (let i = 0; i < payload4k.length; i++) payload4k[i] = (i * 37 + 11) & 0xff;
+    const b64_4k = util.bytesToB64(payload4k);
+    let ts = 2_000_000_000n;
+    for (let i = 0; i < 2005; i++) {
+      ts += 30000n;
+      emit('data', { channelId: rttCh.id, direction: 'rx', timestampUs: String(ts), byteCount: 4096, data: b64_4k });
+    }
+    // Split a 3-byte Chinese UTF-8 char across the last two rows while terminal is STILL hidden!
+    const splitCn = util.utf8('切换零卡顿\n');
+    ts += 30000n;
+    emit('data', { channelId: rttCh.id, direction: 'rx', timestampUs: String(ts), byteCount: 2, data: util.bytesToB64(splitCn.subarray(0, 2)) });
+    ts += 30000n;
+    emit('data', { channelId: rttCh.id, direction: 'rx', timestampUs: String(ts), byteCount: splitCn.length - 2, data: util.bytesToB64(splitCn.subarray(2)) });
+
+    assert.equal(ml.childElementCount, 0, 'hidden terminal must perform zero DOM insertions');
+
+    // Switch back to terminal: only a small virtual slice mounts, binary rows auto-render as Hex,
+    // and valid UTF-8 Chinese text rows decode cleanly without corruption!
+    get('view-terminal').hidden = false;
+    emit('viewChanged', 'terminal');
+    assert.equal(ml.dataset.totalRows, '2000');
+    assert.ok(ml.childElementCount >= 2 && ml.childElementCount <= 40, `virtualized DOM should stay tiny (got ${ml.childElementCount})`);
+    assert.equal(ml.children.at(-1).querySelector('.bytes').textContent, '切换零卡顿\n');
+    const prevBinRow = ml.children.at(-3).querySelector('.bytes').textContent;
+    assert.match(prevBinRow, /^[0-9A-F]{2}(?: [0-9A-F]{2})+$/, 'raw binary RTT rows in auto mode must render as clean Hex');
+  } finally {
+    globalThis.requestAnimationFrame = priorRaf;
+    get('view-terminal').hidden = prevViewHidden;
+    ml.clientHeight = prevCH;
+    ml.clientWidth = prevCW;
+    S.project.channels.pop();
+    S.channelMap = new Map(S.project.channels.map((c) => [c.id, c]));
+    S.runtimes.delete(rttCh.id);
+    select('a');
+  }
+});

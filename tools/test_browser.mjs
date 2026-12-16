@@ -507,7 +507,10 @@ try {
     assert.equal(await page.locator('#msglist > .row').count(), beforeRows);
     assert.match(await page.locator('#pause-note').innerText(), /采集继续/);
     await page.locator('#btn-pause').click();
-    await page.waitForFunction(() => document.querySelector('#msglist').childElementCount === 2000);
+    await page.waitForFunction(() => {
+      const ml = document.querySelector('#msglist');
+      return ml && (ml.dataset.totalRows === '2000' || ml.childElementCount === 2000) && ml.childElementCount <= 120;
+    });
     assert.match(await page.locator('#evicted-note').innerText(), /移出视图/);
     await page.locator('input[name="filter-dir"][value="tx"]').check();
     await udpSend(Buffer.from([1]), udpPort);
