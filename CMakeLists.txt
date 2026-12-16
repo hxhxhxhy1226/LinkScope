@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(EmbeddedDebugTerminal VERSION 0.9.3 LANGUAGES CXX)
+project(EmbeddedDebugTerminal VERSION 0.9.4 LANGUAGES CXX)
 
 if(NOT WIN32)
   message(FATAL_ERROR "EmbeddedDebugTerminal targets Windows 10/11 only.")
