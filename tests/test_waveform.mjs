@@ -729,12 +729,27 @@ await test('Fixed & estimated sample-rate timebase: uniform sub-ms X-axis, kHz/�
   await get('wf-window').fire('change');
   wf.setWaveformCursorMode('dual');
   wf.setWaveformCursors(366, 376);
+  numericCanvasCalls.length = 0;
   flushFrames();
 
-  // In raw timestamp mode, all 56 points have identical PC timestamp -> Δt=0.00 ms, f=—
+  // Even in default timestamp mode, within-batch microsecond interpolation resolves 50 µs/pt -> Δt=0.500 ms (500 µs), f=2.00 kHz
   assert.equal(wf.getWaveformSnapshot().cursors.dSeq, 10);
-  assert.equal(wf.getWaveformSnapshot().cursors.dtMs, 0);
-  assert.match(get('wf-cursor-summary').textContent, /ΔN=10\s+Δt=0\.00 ms\s+f=—/);
+  assert.ok(Math.abs(wf.getWaveformSnapshot().cursors.dtMs - 0.5) < 1e-6);
+  assert.ok(Math.abs(wf.getWaveformSnapshot().cursors.freqHz - 2000) < 1e-3);
+  assert.match(get('wf-cursor-summary').textContent, /ΔN=10\s+Δt=0\.500 ms \(500 µs\)\s+f=2\.00 kHz/);
+  const tsXAxisTexts = numericCanvasCalls
+    .filter((c) => c[0] === 'fillText' && typeof c[1] === 'string' && /ms$|µs$|s$/.test(c[1]) && c[3] > 320)
+    .map((c) => c[1]);
+  assert.equal(tsXAxisTexts.length, 9);
+  assert.equal(new Set(tsXAxisTexts).size, 9, `expected 9 distinct timestamp X ticks, got: ${tsXAxisTexts.join(', ')}`);
+
+  // Single-sample delta (ΔN=1) also reaches microsecond resolution (50 µs) in default timestamp mode
+  wf.setWaveformCursors(366, 367);
+  flushFrames();
+  assert.ok(Math.abs(wf.getWaveformSnapshot().cursors.dtMs - 0.05) < 1e-6);
+  assert.match(get('wf-cursor-summary').textContent, /ΔN=1\s+Δt=0\.050 ms \(50 µs\)\s+f=20\.00 kHz/);
+  wf.setWaveformCursors(366, 376);
+  flushFrames();
 
   // Switch to fixed sample rate = 20000 Hz via toolbar DOM controls
   get('wf-timebase').value = 'fixed';

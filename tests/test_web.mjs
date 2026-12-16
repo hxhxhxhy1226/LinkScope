@@ -1263,3 +1263,58 @@ await test('Hidden terminal defers DOM work, virtualizes 2000 x 4KiB binary burs
     select('a');
   }
 });
+
+await test('J-Link RTT dialog remembers last chip and connection config across new channel opens', async () => {
+  const store = new Map();
+  const prevLS = globalThis.localStorage;
+  globalThis.localStorage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+    removeItem: (k) => store.delete(k),
+  };
+  try {
+    openChannelDialog({ type: 'jlinkRtt' });
+    get('ch-rtt-mode').value = 'usb';
+    await get('ch-rtt-mode').fire('change');
+    get('ch-rtt-device').value = 'STM32F411CE';
+    get('ch-rtt-interface').value = 'SWD';
+    get('ch-rtt-speed').value = '8000';
+    get('ch-rtt-serial').value = '99887766';
+    get('ch-rtt-addr').value = '0x20000400';
+    get('ch-rtt-usb-timeout').value = '6000';
+    const saved = get('form-channel').fire('submit');
+    pending.shift()(response({ channel: { id: 'rtt-mem' } }, 201));
+    await saved;
+
+    // Re-opening Add Channel for J-Link RTT automatically restores all last settings
+    openChannelDialog({ type: 'jlinkRtt' });
+    assert.equal(get('ch-rtt-mode').value, 'usb');
+    assert.equal(get('ch-rtt-device').value, 'STM32F411CE');
+    assert.equal(get('ch-rtt-interface').value, 'SWD');
+    assert.equal(get('ch-rtt-speed').value, '8000');
+    assert.equal(get('ch-rtt-serial').value, '99887766');
+    assert.equal(get('ch-rtt-addr').value, '0x20000400');
+    assert.equal(get('ch-rtt-usb-timeout').value, '6000');
+    await get('ch-cancel').fire('click');
+
+    // Editing an existing RTT channel still loads that channel's own settings instead of lastRtt
+    openChannelDialog({ channel: { id: 'rtt-other', type: 'jlinkRtt', settings: { mode: 'usb', device: 'NRF52840_XXAA', interface: 'SWD', speedKHz: 4000, connectTimeoutMs: 10000 } } });
+    assert.equal(get('ch-rtt-device').value, 'NRF52840_XXAA');
+    assert.equal(get('ch-rtt-speed').value, '4000');
+    await get('ch-cancel').fire('click');
+
+    // Even after a full app restart on a new random port (empty localStorage), backend snapshot lastJLinkRtt restores config
+    store.clear();
+    S.lastJLinkRtt = { mode: 'usb', usb: { device: 'STM32H743VI', interface: 'SWD', speedKHz: 12000, serialNumber: '', rttAddress: '0x24000000 0x80000', connectTimeoutMs: 10000 } };
+    openChannelDialog({ type: 'jlinkRtt' });
+    assert.equal(get('ch-rtt-device').value, 'STM32H743VI');
+    assert.equal(get('ch-rtt-speed').value, '12000');
+    assert.equal(get('ch-rtt-addr').value, '0x24000000 0x80000');
+    await get('ch-cancel').fire('click');
+  } finally {
+    S.lastJLinkRtt = null;
+    if (prevLS === undefined) delete globalThis.localStorage;
+    else globalThis.localStorage = prevLS;
+    select('a');
+  }
+});

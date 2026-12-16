@@ -23,12 +23,14 @@ if (-not $BuildDir) {
 } elseif (-not [System.IO.Path]::IsPathRooted($BuildDir)) {
     $BuildDir = Join-Path $repo $BuildDir
 }
+$BuildDir = [System.IO.Path]::GetFullPath($BuildDir)
 
 if (-not $OutDir) {
     $OutDir = Join-Path $repo "dist"
 } elseif (-not [System.IO.Path]::IsPathRooted($OutDir)) {
     $OutDir = Join-Path $repo $OutDir
 }
+$OutDir = [System.IO.Path]::GetFullPath($OutDir)
 
 if ($SkipTests) {
     & (Join-Path $PSScriptRoot "build.ps1") -Toolchain $tc.Kind -Config Release -BuildDir $BuildDir

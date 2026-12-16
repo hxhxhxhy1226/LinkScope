@@ -6,6 +6,7 @@
 #include "webserver/api_server.h"
 
 #include <httplib.h>
+#include <shlobj.h>
 
 #include <algorithm>
 #include <atomic>
@@ -38,6 +39,125 @@ namespace {
 
 using httplib::Request;
 using httplib::Response;
+
+std::mutex& rttPrefMutex() {
+  static std::mutex m;
+  return m;
+}
+
+std::wstring lastJLinkRttPrefPath() {
+  std::wstring base;
+  PWSTR knownPath = nullptr;
+  if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_CREATE, nullptr, &knownPath)) &&
+      knownPath != nullptr) {
+    base.assign(knownPath);
+    CoTaskMemFree(knownPath);
+  } else {
+    if (knownPath != nullptr) CoTaskMemFree(knownPath);
+    for (const wchar_t* env : {L"LOCALAPPDATA", L"APPDATA"}) {
+      wchar_t buf[MAX_PATH * 4]{};
+      const DWORD n = GetEnvironmentVariableW(env, buf, static_cast<DWORD>(std::size(buf)));
+      if (n > 0 && n < std::size(buf)) {
+        base.assign(buf, n);
+        break;
+      }
+    }
+  }
+  if (base.empty()) return {};
+  while (!base.empty() && (base.back() == L'\\' || base.back() == L'/')) base.pop_back();
+  std::wstring dir = base + L"\\LinkScope";
+  CreateDirectoryW(dir.c_str(), nullptr);
+  dir.append(L"\\last_jlink_rtt.json");
+  return dir;
+}
+
+Json loadLastJLinkRttPrefUnlocked() {
+  const std::wstring path = lastJLinkRttPrefPath();
+  if (path.empty()) return Json();
+  HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return Json();
+  LARGE_INTEGER sz{};
+  std::string raw;
+  if (GetFileSizeEx(h, &sz) && sz.QuadPart > 0 && sz.QuadPart <= 16384) {
+    raw.resize(static_cast<size_t>(sz.QuadPart));
+    DWORD got = 0;
+    if (!ReadFile(h, raw.data(), static_cast<DWORD>(raw.size()), &got, nullptr) ||
+        got != raw.size()) {
+      raw.clear();
+    }
+  }
+  CloseHandle(h);
+  if (raw.empty()) return Json();
+  try {
+    Json parsed = Json::parse(raw);
+    if (parsed.is_object()) return parsed;
+  } catch (...) {
+  }
+  return Json();
+}
+
+Json loadLastJLinkRttPref() {
+  std::lock_guard<std::mutex> lock(rttPrefMutex());
+  return loadLastJLinkRttPrefUnlocked();
+}
+
+void saveLastJLinkRttPref(const Json& settings) {
+  if (!settings.is_object()) return;
+  std::lock_guard<std::mutex> lock(rttPrefMutex());
+  const std::wstring path = lastJLinkRttPrefPath();
+  if (path.empty()) return;
+  Json prev = loadLastJLinkRttPrefUnlocked();
+  const std::string mode = settings.value("mode", "usb") == "bridge" ? "bridge" : "usb";
+  Json next = Json::object();
+  next["mode"] = mode;
+  next["usb"] = (prev.is_object() && prev.contains("usb") && prev["usb"].is_object())
+                    ? prev["usb"]
+                    : Json::object();
+  next["bridge"] = (prev.is_object() && prev.contains("bridge") && prev["bridge"].is_object())
+                       ? prev["bridge"]
+                       : Json::object();
+  if (mode == "usb") {
+    Json u = Json::object();
+    u["device"] = settings.value("device", std::string());
+    u["interface"] = settings.value("interface", std::string("SWD"));
+    u["speedKHz"] = settings.value("speedKHz", 4000);
+    u["serialNumber"] = settings.value("serialNumber", std::string());
+    u["rttAddress"] = settings.value("rttAddress", std::string());
+    u["connectTimeoutMs"] = settings.value("connectTimeoutMs", 10000);
+    next["usb"] = std::move(u);
+  } else {
+    Json b = Json::object();
+    b["host"] = settings.value("host", std::string("127.0.0.1"));
+    b["port"] = settings.value("port", 19021);
+    b["rttAddress"] = settings.value("rttAddress", std::string());
+    b["connectTimeoutMs"] = settings.value("connectTimeoutMs", 3000);
+    next["bridge"] = std::move(b);
+  }
+  const std::string text = next.dump();
+  const std::wstring tmp = path + L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp";
+  HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                         FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return;
+  DWORD written = 0;
+  const bool ok = WriteFile(h, text.data(), static_cast<DWORD>(text.size()), &written, nullptr) &&
+                  written == text.size();
+  CloseHandle(h);
+  if (ok) {
+    MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+  } else {
+    DeleteFileW(tmp.c_str());
+  }
+}
+
+void maybePersistJLinkRtt(const Json& responseBody) {
+  if (!responseBody.is_object()) return;
+  const auto it = responseBody.find("channel");
+  if (it == responseBody.end() || !it->is_object()) return;
+  if (it->value("type", std::string()) != "jlinkRtt") return;
+  const auto sit = it->find("settings");
+  if (sit != it->end() && sit->is_object()) saveLastJLinkRttPref(*sit);
+}
 
 constexpr const char* kJsonType = "application/json; charset=utf-8";
 constexpr size_t kMaxJsonDepth = 64;
@@ -504,7 +624,11 @@ void ApiServer::Impl::addRoutes() {
   svr.Post("/api/v1/session/exchange", route(A::Public, B::Required, nullptr,
                                              [this](Ctx& c, Response& res) { exchange(c, res); }));
   svr.Get("/api/v1/snapshot", route(A::Session, B::None, nullptr, [&e](Ctx& c, Response& res) {
-            writeResult(res, okResult(e.snapshot(c.session.expiresAtUs)));
+            Json snap = e.snapshot(c.session.expiresAtUs);
+            if (Json pref = loadLastJLinkRttPref(); pref.is_object() && !pref.empty()) {
+              snap["lastJLinkRtt"] = std::move(pref);
+            }
+            writeResult(res, okResult(std::move(snap)));
           }));
   svr.Get("/api/v1/serial-ports", route(A::Session, B::None, nullptr, [](Ctx&, Response& res) {
             std::unordered_map<std::string, hal::CanDeviceInfo> canByPort;
@@ -611,8 +735,18 @@ void ApiServer::Impl::addRoutes() {
              writeResult(res, okResult(std::move(body)));
            }));
   svr.Post("/api/v1/can/calc-baud", withBody(&E::canCalculateBaud));
-  svr.Post("/api/v1/channels", withBody(&E::createChannel));
-  svr.Put("/api/v1/channels/:id", withIdBody(&E::updateChannel));
+  svr.Post("/api/v1/channels",
+           route(A::Session, B::Required, nullptr, [&e](Ctx& c, Response& res) {
+             ApiResult r = e.createChannel(c.body);
+             if (r.status >= 200 && r.status < 300) maybePersistJLinkRtt(r.body);
+             writeResult(res, std::move(r));
+           }));
+  svr.Put("/api/v1/channels/:id",
+          route(A::Session, B::Required, nullptr, [&e](Ctx& c, Response& res) {
+            ApiResult r = e.updateChannel(c.param("id"), c.body);
+            if (r.status >= 200 && r.status < 300) maybePersistJLinkRtt(r.body);
+            writeResult(res, std::move(r));
+          }));
   svr.Delete("/api/v1/channels/:id",
              route(A::Session, B::None, "expectedRevision", [&e](Ctx& c, Response& res) {
                const std::string revision = c.req.get_param_value("expectedRevision");

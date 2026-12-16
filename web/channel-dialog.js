@@ -18,6 +18,57 @@ const CUSTOM_FIELDS = {
   'ch-baud': { presets: BAUD_PRESETS, input: 'ch-baud-custom' },
   'ch-rtt-speed': { presets: RTT_SPEED_PRESETS, input: 'ch-rtt-speed-custom' },
 };
+const LAST_RTT_STORAGE_KEY = 'linkscope.lastJLinkRtt';
+
+function loadLastRttConfig() {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const raw = localStorage.getItem(LAST_RTT_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') return parsed;
+      }
+    }
+  } catch {
+    // ignore storage errors and fall back to backend snapshot preference
+  }
+  return S.lastJLinkRtt && typeof S.lastJLinkRtt === 'object' ? S.lastJLinkRtt : null;
+}
+
+function saveLastRttConfig(settings) {
+  if (!settings || typeof settings !== 'object') return;
+  const prev = loadLastRttConfig() || {};
+  const mode = settings.mode === 'bridge' ? 'bridge' : 'usb';
+  const next = {
+    mode,
+    usb: prev.usb && typeof prev.usb === 'object' ? { ...prev.usb } : {},
+    bridge: prev.bridge && typeof prev.bridge === 'object' ? { ...prev.bridge } : {},
+  };
+  if (mode === 'usb') {
+    next.usb = {
+      device: String(settings.device || ''),
+      interface: String(settings.interface || 'SWD'),
+      speedKHz: Number(settings.speedKHz) || 4000,
+      serialNumber: String(settings.serialNumber || ''),
+      rttAddress: String(settings.rttAddress || ''),
+      connectTimeoutMs: Number(settings.connectTimeoutMs) || 10000,
+    };
+  } else {
+    next.bridge = {
+      host: String(settings.host || '127.0.0.1'),
+      port: Number(settings.port) || 19021,
+      rttAddress: String(settings.rttAddress || ''),
+      connectTimeoutMs: Number(settings.connectTimeoutMs) || 3000,
+    };
+  }
+  S.lastJLinkRtt = next;
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(LAST_RTT_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage quota / privacy mode errors
+  }
+}
 const FIELDS = {
   serial: { portName: 'ch-port', baudRate: 'ch-baud', dataBits: 'ch-databits', parity: 'ch-parity', stopBits: 'ch-stopbits', flowControl: 'ch-flow' },
   tcpClient: { host: 'ch-host', port: 'ch-tport', connectTimeoutMs: 'ch-ctimeout' },
@@ -495,9 +546,16 @@ function setSelectOrCustom(selId, raw) {
 
 function fill(ch, opts) {
   $('ch-type').value = ch ? ch.type : opts.type || 'serial';
-  $('ch-rtt-mode').value = ch && ch.type === 'jlinkRtt' ? ch.settings.mode : 'usb';
+  const lastRtt = !ch ? loadLastRttConfig() : null;
+  $('ch-rtt-mode').value = ch && ch.type === 'jlinkRtt'
+    ? ch.settings.mode
+    : (lastRtt?.mode === 'bridge' ? 'bridge' : 'usb');
   for (const [t, fields] of Object.entries(FIELDS)) {
-    const s = { ...DEFAULTS[t], ...(ch && fieldGroup() === t ? ch.settings : {}) };
+    let saved = {};
+    if (ch && fieldGroup() === t) saved = ch.settings;
+    else if (!ch && t === 'rtt-usb' && lastRtt?.usb) saved = lastRtt.usb;
+    else if (!ch && t === 'rtt-bridge' && lastRtt?.bridge) saved = lastRtt.bridge;
+    const s = { ...DEFAULTS[t], ...saved };
     if (t === 'serial' && opts.portName) s.portName = opts.portName;
     for (const [k, id] of Object.entries(fields)) {
       const node = $(id);
@@ -899,6 +957,7 @@ async function submit(e) {
   try {
     const { data } = editing ? await api('PUT', `/channels/${seg(editing.id)}`, body) : await api('POST', '/channels', body);
     if (version !== dialogVersion || isLocked()) return;
+    if (t === 'jlinkRtt') saveLastRttConfig(settings);
     closeDialog($('dlg-channel'));
     if (data && data.channel) select(data.channel.id);
     if (!editing && t === 'jlinkRtt') emit('view', 'terminal');

@@ -29,6 +29,7 @@ export const S = {
   savedRevision: null,
   dirty: false,
   projectFile: null,
+  lastJLinkRtt: null,       // persisted last J-Link RTT channel settings from backend
   runtimes: new Map(),      // channelId -> runtime object
   counters: new Map(),      // channelId -> {rxBytes, txBytes, rxEvents, txEvents} as BigInt
   errors: new Map(),        // channelId -> local observed error frame/line count
@@ -224,6 +225,9 @@ export function applySnapshot(snap) {
   S.server = snap.server || null;
   S.sessionExpiresAtUs = (snap.session && snap.session.expiresAtUs) || null;
   S.serverTimeUs = snap.serverTimeUs || null;
+  if (snap.lastJLinkRtt && typeof snap.lastJLinkRtt === 'object') {
+    S.lastJLinkRtt = snap.lastJLinkRtt;
+  }
   setProject(snap, S.project === null || instanceChanged || projectChanged || identityChanged);
   setRuntimes(snap.channels);
   S.operations = new Map();

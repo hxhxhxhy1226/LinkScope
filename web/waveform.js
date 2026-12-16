@@ -3015,8 +3015,22 @@ export function ingestWaveformBytes(channelId, bytes, timestampMs = Date.now(), 
   const rt = runtime(channelId);
   if (rt && rt.state !== 'running') { resetChannelParser(channelId); return 0; }
   if (protocol === 'custom' && !customValidation.ok) return 0;
+  const prevCount = ring.count;
+  const prevTsMs = prevCount > 0 ? ring.timestamps[ring.ringIndex(prevCount - 1)] : NaN;
   const count = getSourceParser(channelId, source).feedRing(bytes, ring, timestampMs, !paused);
   if (paused || !count) return 0;
+  if (count > 1 && Number.isFinite(timestampMs) && Number.isFinite(prevTsMs)) {
+    const batchSpanMs = timestampMs - prevTsMs;
+    if (batchSpanMs > 0 && batchSpanMs <= 2000) {
+      const stored = Math.min(count, ring.count);
+      const baseIdx = ring.count - stored;
+      const startStep = count - stored;
+      const stepMs = batchSpanMs / count;
+      for (let i = 0; i < stored; i++) {
+        ring.timestamps[ring.ringIndex(baseIdx + i)] = prevTsMs + (startStep + i + 1) * stepMs;
+      }
+    }
+  }
   scheduleDraw(false);
   return count;
 }
@@ -3704,8 +3718,11 @@ export function initWaveform() {
     if (typeof ev.timestampUs === 'string' && /^\d{1,20}$/.test(ev.timestampUs)) {
       const fastNum = ev.timestampUs.length <= 16 ? Number(ev.timestampUs) : NaN;
       const value = fastNum <= 9007199254740991
-        ? Math.floor(fastNum / 1000)
-        : Number(BigInt(ev.timestampUs) / 1000n);
+        ? fastNum / 1000
+        : (() => {
+            const us = BigInt(ev.timestampUs);
+            return Number(us / 1000n) + Number(us % 1000n) / 1000;
+          })();
       if (value <= 8640000000000000) tsMs = value;
     }
     ingestWaveformBytes(ev.channelId, bytes, tsMs, ev);
