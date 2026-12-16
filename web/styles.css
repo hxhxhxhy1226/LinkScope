@@ -1272,6 +1272,17 @@ progress.can-det-prog { width: 100%; height: 8px; accent-color: var(--accent); b
 .wf-tune-body {
   display: flex; flex-direction: column; gap: 6px; padding: 8px 10px 9px;
 }
+.wf-tune-ch-row {
+  display: flex; align-items: center; gap: 6px; min-width: 0;
+}
+.wf-tune-ch-lbl {
+  flex: none; font-size: 10.5px; color: var(--text-2); white-space: nowrap;
+}
+.wf-tune-ch-row .compact-sel {
+  flex: 1 1 0; min-width: 0; max-width: none; min-height: 25px;
+  padding: 2px 18px 2px 7px; font-size: 10.5px;
+  overflow: hidden; text-overflow: ellipsis;
+}
 .wf-tune-opts { display: flex; align-items: center; gap: 5px; }
 .wf-tune-opts .compact-sel {
   flex: 1 1 0; min-width: 0; max-width: none; min-height: 25px;

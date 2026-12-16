@@ -3,6 +3,7 @@
 // 时间轴回放滑块、可锁定双竖线测量游标、右侧通道参数面板、CSV 导出与可折叠快捷调参）。
 import { $, el, svgEl, option, eventBytes, parseHex, fmtTime, toast, downloadTextFile } from './util.js';
 import { S, on, channels, channelById, runtime, isLocked } from './state.js';
+import { selectedPeer } from './channels.js';
 import { channelName } from './labels.js';
 import { buildFramePayload, computeChecksum } from './checksum.js';
 import { currentFrameOptions, dispatchRawSend, captureSendTarget } from './sendbar.js';
@@ -912,6 +913,7 @@ const parsers = new Map();
 const resyncSources = new Map();
 
 let listenChannelId = '';
+let quickTuneChannelId = '';
 let observedListenChannelId = null;
 let observedInstanceId = S.instanceId;
 let observedProjectEpoch = S.projectEpoch;
@@ -2803,11 +2805,24 @@ function markField(node, invalid) {
   node.classList.toggle('invalid', invalid);
 }
 
-export function waveformSendTargetLabel(target = captureSendTarget()) {
+function captureQuickTuneTarget() {
+  if (quickTuneChannelId && !channelById(quickTuneChannelId)) quickTuneChannelId = '';
+  if (quickTuneChannelId) {
+    return { channelId: quickTuneChannelId, peerId: selectedPeer(quickTuneChannelId), custom: true };
+  }
+  return { ...captureSendTarget(), custom: false };
+}
+
+export function waveformSendTargetLabel(target = captureQuickTuneTarget()) {
   const ch = channelById(target.channelId);
-  if (!ch) return '发送至当前选中通道：未选择（监听设置不改变发送目标）';
+  if (!ch) {
+    return target.custom
+      ? '发送至指定通道：未选择'
+      : '发送至当前选中通道：未选择（监听设置不改变发送目标）';
+  }
   const peer = ch.type === 'tcpServer' ? ` · 对端 ${target.peerId || '未选择'}`
     : ch.type === 'udp' ? ` · ${ch.settings?.remoteAddress || '未设远端'}:${ch.settings?.remotePort || '—'}` : '';
+  if (target.custom) return `发送至指定通道：${channelName(ch)}${peer}`;
   return `发送至当前选中通道：${channelName(ch)}${peer}（监听设置不改变发送目标）`;
 }
 
@@ -2882,15 +2897,30 @@ function updateToolbarDom() {
   if ($('wf-tx-data')) $('wf-tx-data').disabled = locked;
   if ($('wf-tx-enc')) $('wf-tx-enc').disabled = locked;
   if ($('wf-tx-nl')) $('wf-tx-nl').disabled = locked;
+  const txChSel = $('wf-tx-channel');
+  if (txChSel) {
+    if (quickTuneChannelId && !channelById(quickTuneChannelId)) quickTuneChannelId = '';
+    const curSelected = channelById(S.selectedChannelId);
+    const followLabel = curSelected ? `跟随当前 (${channelName(curSelected)})` : '跟随当前通道';
+    const opts = [option('', followLabel)];
+    for (const c of channels()) {
+      const running = runtime(c.id)?.state === 'running';
+      opts.push(option(c.id, `${running ? '● ' : ''}${channelName(c)}`));
+    }
+    txChSel.replaceChildren(...opts);
+    txChSel.value = quickTuneChannelId;
+    txChSel.disabled = locked;
+  }
+  const tuneTarget = captureQuickTuneTarget();
+  const targetTxt = waveformSendTargetLabel(tuneTarget);
   if ($('wf-tx-send')) {
     $('wf-tx-send').disabled = locked;
-    $('wf-tx-send').title = waveformSendTargetLabel();
+    $('wf-tx-send').title = targetTxt;
   }
   syncTuneEncodingUi();
-  const targetTxt = waveformSendTargetLabel();
   if ($('wf-tx-target')) $('wf-tx-target').textContent = targetTxt;
   if ($('wf-tx-target-brief')) {
-    const ch = channelById(captureSendTarget().channelId);
+    const ch = channelById(tuneTarget.channelId);
     $('wf-tx-target-brief').textContent = ch ? `→ ${channelName(ch)}` : '未选通道';
   }
   if (customEditorDirty) { customEditorDirty = false; renderCustomFieldsEditor(); }
@@ -2926,13 +2956,14 @@ function renderQuickSlots() {
   wrap.hidden = false;
   wrap.replaceChildren(...slots.map((s) => el('button', {
     type: 'button', class: 'small btn-plain wf-qbtn', disabled: locked,
-    title: `${waveformSendTargetLabel()}\n${s.data}`,
+    title: `${waveformSendTargetLabel(captureQuickTuneTarget())}\n${s.data}`,
     onclick: async () => {
       const note = $('wf-tx-note');
-      const label = waveformSendTargetLabel();
+      const target = captureQuickTuneTarget();
+      const label = waveformSendTargetLabel(target);
       const epoch = S.projectEpoch;
       const instanceId = S.instanceId;
-      const result = await sendMultiSlot(s.slot, s.page);
+      const result = await sendMultiSlot(s.slot, s.page, target.custom ? target : null);
       if (note && epoch === S.projectEpoch && instanceId === S.instanceId) {
         note.textContent = `${result.ok ? '✓ 已提交快捷指令' : `✕ ${result.reason || '发送失败'}`} · ${label}`;
       }
@@ -3044,7 +3075,7 @@ export function getWaveformSnapshot() {
     capacity: ring.capacity, decimals, xMode, cursorMode, tuneExpanded,
     timeBaseMode, fixedSampleRateHz, effectiveSampleRateHz: getEffectiveSampleRateHz(),
     cursors: cStats ? { seq1: cStats.seq1, seq2: cStats.seq2, dSeq: cStats.dSeq, dtMs: cStats.dtMs, freqHz: cStats.freqHz } : null,
-    listenChannelId, effectiveChannelId: effectiveChannelId(), streamCount: parsers.size, resyncCount: resyncSources.size,
+    listenChannelId, quickTuneChannelId, effectiveChannelId: effectiveChannelId(), streamCount: parsers.size, resyncCount: resyncSources.size,
     customError: customValidation.error, rangeError, canvasError, yMinLock, yMaxLock,
     sampleCount: ring.count, totalSamples: ring.totalSamples, channelCount: active.length,
     channels: active.map((c) => {
@@ -3307,6 +3338,13 @@ export function setWaveformListenChannel(channelId = '') {
   return true;
 }
 
+export function setWaveformQuickTuneChannel(channelId = '') {
+  if (typeof channelId !== 'string' || (channelId && !channelById(channelId))) { toast('快捷调参发送通道不存在'); return false; }
+  if (quickTuneChannelId !== channelId) { quickTuneChannelId = channelId; }
+  renderToolbar();
+  return true;
+}
+
 export function setWaveformPaused(next) {
   if (typeof next !== 'boolean') return false;
   if (paused !== next) {
@@ -3363,7 +3401,7 @@ async function sendQuickTune() {
     if (note) note.textContent = '数据为空';
     return;
   }
-  const target = captureSendTarget();
+  const target = captureQuickTuneTarget();
   const label = waveformSendTargetLabel(target);
   const epoch = S.projectEpoch;
   const instanceId = S.instanceId;
@@ -3571,6 +3609,7 @@ export function initWaveform() {
   });
 
   $('wf-tx-enc')?.addEventListener('change', syncTuneEncodingUi);
+  $('wf-tx-channel')?.addEventListener('change', (e) => setWaveformQuickTuneChannel(e.target.value));
   $('wf-tx-nl')?.addEventListener('change', (e) => {
     const termNl = $('send-newline');
     if (termNl) {
@@ -3753,6 +3792,7 @@ export function initWaveform() {
     if (ev?.cause === 'load' || observedInstanceId !== S.instanceId || observedProjectEpoch !== S.projectEpoch) {
       clearWaveform();
       channelPrefs = makeDefaultChannelPrefs();
+      quickTuneChannelId = '';
       if ($('wf-tx-note')) $('wf-tx-note').textContent = '';
     } else if (ev?.cause === 'snapshot') resetAllParsers(true);
     observedInstanceId = S.instanceId;

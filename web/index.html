@@ -85,7 +85,7 @@
   <section class="picker channel-bar sub" aria-labelledby="picker-title">
     <div class="sub-hd">
       <div class="sub-brand-title">LinkScope</div>
-      <p>嵌入式调试助手 · <span id="side-version">v0.9.5</span></p>
+      <p>嵌入式调试助手 · <span id="side-version">v0.9.6</span></p>
     </div>
     <div class="picker-head sub-sec">
       <h2 id="picker-title">通道</h2>
@@ -789,6 +789,12 @@
               <button type="button" id="wf-tune-toggle" class="wf-tune-fold" aria-expanded="true" aria-controls="wf-tune-body" title="收起或展开快捷调参面板">收起 ▾</button>
             </div>
             <div id="wf-tune-body" class="wf-tune-body">
+              <label class="wf-tune-ch-row">
+                <span class="wf-tune-ch-lbl">发送</span>
+                <select id="wf-tx-channel" class="compact-sel" aria-label="快捷调参发送通道" title="独立选择快捷调参的发送通道（例如 RTT 接收波形、串口发送调参）">
+                  <option value="">跟随当前通道</option>
+                </select>
+              </label>
               <div class="wf-tune-opts">
                 <select id="wf-tx-enc" class="compact-sel" aria-label="快捷调参编码">
                   <option value="text" selected>文本</option>

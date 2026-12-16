@@ -821,3 +821,65 @@ await test('Fixed & estimated sample-rate timebase: uniform sub-ms X-axis, kHz/�
   wf.setWaveformCursorMode('hover');
   wf.setWaveformProtocol('firewater');
 });
+
+await test('Quick tune supports independent send channel (e.g. RTT RX waveform + USART TX tuning)', async () => {
+  setupChannel();
+  get('view-waveform').hidden = false;
+  // Channel 'a' = RTT (selected & receiving waveform), Channel 'b' = USART (tuning target)
+  S.selectedChannelId = 'a';
+  wf.setWaveformListenChannel('');
+  wf.setWaveformQuickTuneChannel('');
+  emit('selection', 'a');
+  flushFrames();
+  assert.equal(wf.getWaveformSnapshot().effectiveChannelId, 'a');
+  assert.equal(wf.getWaveformSnapshot().quickTuneChannelId, '');
+  assert.match(get('wf-tx-target').textContent, /当前选中通道：A/);
+
+  // Select independent channel 'b' in Quick Tune dropdown without changing waveform RX channel 'a'
+  get('wf-tx-channel').value = 'b';
+  await get('wf-tx-channel').fire('change');
+  flushFrames();
+  assert.equal(wf.getWaveformSnapshot().effectiveChannelId, 'a');
+  assert.equal(wf.getWaveformSnapshot().quickTuneChannelId, 'b');
+  assert.match(get('wf-tx-target').textContent, /指定通道：B/);
+  assert.match(get('wf-tx-target-brief').textContent, /→ B/);
+
+  // Sending via Quick Tune dispatches to 'b' while waveform still ingests from 'a'
+  S.capabilities = { rawSend: { tcpClient: true } };
+  S.limits = { maxSendBytes: 65536, maxJsonBodyBytes: 1048576 };
+  get('wf-tx-data').value = 'kp=1.2';
+  get('wf-tx-enc').value = 'text';
+  get('send-newline').value = 'lf';
+  get('send-checksum').value = '';
+  get('send-cs-skip').value = '0';
+  const { useSession } = await import(new URL('../web/api.js', import.meta.url));
+  useSession({ token: 'wf-test-only', instanceId: 'wf-test' });
+  const requests = [];
+  const oldFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    requests.push({ url, body: JSON.parse(init.body) });
+    return {
+      ok: true, status: 200,
+      text: async () => JSON.stringify({
+        operation: { id: 'wf-tune-usart', kind: 'send', state: 'succeeded', channelId: 'b', bytesWritten: 7, result: { requestedBytes: 7 } },
+      }),
+    };
+  };
+  try {
+    assert.equal(wf.ingestWaveformBytes('a', utf8('1.5,2.5\n'), 2000), 1);
+    await get('wf-tx-send').fire('click');
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].url, '/api/v1/channels/b/send');
+    assert.equal(atob(requests[0].body.data), 'kp=1.2\n');
+    assert.match(get('wf-tx-note').textContent, /✓ 本地已写 7 B · 发送至指定通道：B/);
+  } finally {
+    globalThis.fetch = oldFetch;
+  }
+
+  // Reset back to follow-selected channel
+  get('wf-tx-channel').value = '';
+  await get('wf-tx-channel').fire('change');
+  flushFrames();
+  assert.equal(wf.getWaveformSnapshot().quickTuneChannelId, '');
+  assert.match(get('wf-tx-target').textContent, /当前选中通道：A/);
+});

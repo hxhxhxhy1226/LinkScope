@@ -334,11 +334,11 @@ export function stopMultiSend(message = '') {
   task.stop(); render();
 }
 
-export async function sendMultiSlot(slotIndex, pageIndex = cfg.activePage) {
+export async function sendMultiSlot(slotIndex, pageIndex = cfg.activePage, overrideTarget = null) {
   if (multiTask?.active) return { ok: false, reason: '多条任务进行中，请先停止' };
   const slot = cfg.pages[pageIndex]?.[slotIndex];
   if (!slot || !slotHasInput(slot, cfg.hexMode)) { setNote(`槽位 ${slotIndex} 为空，未发送`); return { ok: false, reason: '数据为空' }; }
-  const built = buildMultiSlotPayload(slot), target = captureSendTarget();
+  const built = buildMultiSlotPayload(slot), target = overrideTarget || captureSendTarget();
   const reason = built.error || evaluateTargetBytes(built.bytes.length, { target }).reason;
   if (reason) { setNote(`⊘ 槽位 ${slotIndex} 不可发送：${reason}`); return { ok: false, reason, notSubmitted: true }; }
   const highlight = { page: pageIndex, slot: slotIndex }, generation = draftGeneration;
@@ -348,8 +348,8 @@ export async function sendMultiSlot(slotIndex, pageIndex = cfg.activePage) {
   try {
     const result = await sendRawBytes(built.bytes, { target, wait: true });
     const current = captureSendTarget();
-    if (generation === draftGeneration && epoch === S.projectEpoch && instanceId === S.instanceId
-        && current.channelId === target.channelId && current.peerId === target.peerId)
+    const stillMatches = overrideTarget || (current.channelId === target.channelId && current.peerId === target.peerId);
+    if (generation === draftGeneration && epoch === S.projectEpoch && instanceId === S.instanceId && stillMatches)
       setNote(result.ok ? `✓ 已发 ${title}：${built.bytes.length} B（${toHex(built.bytes, 32)}${built.bytes.length > 32 ? ' …' : ''}）`
         : `✕ ${title} 未完成：${result.reason || '发送失败'}`);
     return result;
