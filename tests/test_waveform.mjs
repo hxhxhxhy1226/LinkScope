@@ -648,3 +648,55 @@ await test('VOFA+ Y-axis zoom/pan, dual vertical cursors, channel prefs, capacit
   assert.equal(wf.getWaveformSnapshot().channels[0].offset, 0);
   flushFrames();
 });
+
+await test('WaveformRing two-level block mipmap rangeMinMax is bit-exact across wraps, NaNs and spikes', () => {
+  const cap = 1000;
+  const ring = new wf.WaveformRing(cap);
+  for (let i = 0; i < 1650; i++) {
+    const spike = i === 777 ? 99999.5 : i === 1234 ? -88888.25 : Math.sin(i * 0.13) * 50;
+    const ch1 = (i % 73 === 0) ? NaN : Math.cos(i * 0.07) * 20;
+    ring.push([spike, ch1], null, 1000 + i);
+  }
+  const brute = (c, s, e) => {
+    let lo = Infinity, hi = -Infinity;
+    for (let i = s; i < e; i++) {
+      const v = ring.series[c][ring.ringIndex(i)];
+      if (Number.isFinite(v)) { if (v < lo) lo = v; if (v > hi) hi = v; }
+    }
+    return { lo, hi };
+  };
+  for (const [s, e] of [[0, cap], [0, 1], [15, 17], [16, 256], [100, 950], [312, 777], [511, 513], [650, 651], [650, 660], [650, 700], [700, 1000]]) {
+    for (let c = 0; c < 2; c++) {
+      assert.deepEqual(ring.rangeMinMax(c, s, e), brute(c, s, e), `ch=${c} [${s},${e})`);
+    }
+  }
+  let rng = 1234567;
+  for (let t = 0; t < 200; t++) {
+    rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0;
+    const a = rng % cap;
+    rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0;
+    const b = a + 1 + (rng % (cap - a));
+    assert.deepEqual(ring.rangeMinMax(0, a, b), brute(0, a, b), `fuzz ch0 [${a},${b})`);
+    assert.deepEqual(ring.rangeMinMax(1, a, b), brute(1, a, b), `fuzz ch1 [${a},${b})`);
+  }
+});
+
+await test('Zero-alloc feedRing matches feed() across arbitrary chunk boundaries for all 3 protocols', () => {
+  const cases = [
+    [() => new wf.FireWaterParser(), utf8('boot\n1,2\n温度=3.25,pwm=4\n5.5,-6.25,0\n6.')],
+    [() => new wf.JustFloatParser(), concat(makeJF([1, 2, -3.5]), makeJF([4.25]), makeJF([5, 6]).subarray(0, 7))],
+    [() => new wf.CustomFrameParser(cfConfig()), concat(Uint8Array.of(9, 0xaa), makeCF(3), makeCF(4), makeCF(5).subarray(0, 3))],
+  ];
+  for (const [create, bytes] of cases) {
+    const refRing = new wf.WaveformRing(64);
+    for (const f of create().feed(bytes)) refRing.push(f.values, f.names, 42);
+    for (let stride = 1; stride <= 11; stride += 2) {
+      const fastRing = new wf.WaveformRing(64);
+      const parser = create();
+      for (let off = 0; off < bytes.length; off += stride) {
+        parser.feedRing(bytes.subarray(off, Math.min(bytes.length, off + stride)), fastRing, 42, true);
+      }
+      assert.equal(fastRing.toCsv(), refRing.toCsv(), `stride=${stride}`);
+    }
+  }
+});

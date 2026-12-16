@@ -1,7 +1,7 @@
 // waveform.js: VOFA+ 风格实时波形示波器引擎（FireWater / JustFloat / CustomFrame 流式解析、
 // 可配置 5000–100000 点环形缓冲、像素列 Min-Max 降采样、右侧 Y 轴独立缩放/平移、
 // 时间轴回放滑块、可锁定双竖线测量游标、右侧通道参数面板、CSV 导出与可折叠快捷调参）。
-import { $, el, svgEl, option, b64ToBytes, parseHex, fmtTime, toast, downloadTextFile } from './util.js';
+import { $, el, svgEl, option, eventBytes, parseHex, fmtTime, toast, downloadTextFile } from './util.js';
 import { S, on, channels, channelById, runtime, isLocked } from './state.js';
 import { channelName } from './labels.js';
 import { buildFramePayload, computeChecksum } from './checksum.js';
@@ -125,6 +125,7 @@ export class FireWaterParser {
   constructor() {
     this.decoder = new TextDecoder('utf-8', { fatal: false });
     this._line = new Uint8Array(FIREWATER_MAX_BUF);
+    this._scratch = new Float64Array(WF_MAX_CHANNELS);
     this.reset();
   }
   reset() {
@@ -135,6 +136,44 @@ export class FireWaterParser {
   discardPartial(forceBoundary = false) {
     if (forceBoundary || this.length || this.droppingLine) this.droppingLine = true;
     this.length = 0;
+  }
+  _parseAsciiCsvLine(buf, len) {
+    let end = len;
+    while (end > 0 && (buf[end - 1] === 0x0d || buf[end - 1] === 0x20 || buf[end - 1] === 0x09)) end--;
+    let pos = 0;
+    while (pos < end && (buf[pos] === 0x20 || buf[pos] === 0x09)) pos++;
+    if (pos >= end) return -1;
+    // Only take the fast ASCII path if the entire line is plain numeric CSV (no ':' / '=' / UTF-8).
+    for (let i = pos; i < end; i++) {
+      const c = buf[i];
+      if (!((c >= 48 && c <= 57) || c === 44 || c === 46 || c === 45 || c === 43 || c === 101 || c === 69 || c === 32 || c === 9)) {
+        return -2; // contains aliases/prefix/UTF-8 -> fall back to full parser
+      }
+    }
+    let ch = 0;
+    let tokStart = pos;
+    const out = this._scratch;
+    for (let i = pos; i <= end; i++) {
+      if (i < end && buf[i] !== 44) continue;
+      let a = tokStart;
+      let b = i;
+      while (a < b && (buf[a] === 32 || buf[a] === 9)) a++;
+      while (b > a && (buf[b - 1] === 32 || buf[b - 1] === 9)) b--;
+      if (a === b) {
+        // Trailing comma allowed when there is already at least 1 value and it's the final token.
+        if (i === end && ch > 0) break;
+        return -1;
+      }
+      if (ch >= WF_MAX_CHANNELS) return -1;
+      let s = '';
+      for (let k = a; k < b; k++) s += String.fromCharCode(buf[k]);
+      if (!FLOAT_RE.test(s)) return -1;
+      const v = Number(s);
+      if (!Number.isFinite(v)) return -1;
+      out[ch++] = v;
+      tokStart = i + 1;
+    }
+    return ch > 0 ? ch : -1;
   }
   feed(bytes) {
     const out = [];
@@ -155,8 +194,15 @@ export class FireWaterParser {
       }
       if (nl < 0) break;
       if (!this.droppingLine) {
-        const parsed = parseFireWaterLine(this.decoder.decode(this._line.subarray(0, this.length)));
-        if (parsed) out.push(parsed);
+        const fastN = this._parseAsciiCsvLine(this._line, this.length);
+        if (fastN > 0) {
+          const values = new Array(fastN);
+          for (let c = 0; c < fastN; c++) values[c] = this._scratch[c];
+          out.push({ values, names: null });
+        } else if (fastN === -2) {
+          const parsed = parseFireWaterLine(this.decoder.decode(this._line.subarray(0, this.length)));
+          if (parsed) out.push(parsed);
+        }
       }
       this.length = 0;
       this.droppingLine = false;
@@ -164,12 +210,62 @@ export class FireWaterParser {
     }
     return out;
   }
+  feedRing(bytes, targetRing, timestampMs, emitSamples = true) {
+    if (!bytes || !bytes.length) return 0;
+    let count = 0;
+    let start = 0;
+    const len = bytes.length;
+    while (start < len) {
+      const nl = bytes.indexOf(0x0a, start);
+      const end = nl < 0 ? len : nl;
+      const size = end - start;
+      if (nl >= 0 && this.length === 0 && !this.droppingLine) {
+        // Zero-copy line directly inside input bytes
+        if (emitSamples && size <= FIREWATER_MAX_BUF) {
+          const slice = bytes.subarray(start, end);
+          const fastN = this._parseAsciiCsvLine(slice, size);
+          if (fastN > 0) {
+            if (targetRing.pushFixed(this._scratch, fastN, null, timestampMs)) count++;
+          } else if (fastN === -2) {
+            const parsed = parseFireWaterLine(this.decoder.decode(slice));
+            if (parsed && targetRing.push(parsed.values, parsed.names, timestampMs)) count++;
+          }
+        }
+        start = nl + 1;
+        continue;
+      }
+      if (!this.droppingLine) {
+        if (this.length + size > FIREWATER_MAX_BUF) {
+          this.length = 0;
+          this.droppingLine = true;
+        } else {
+          this._line.set(bytes.subarray(start, end), this.length);
+          this.length += size;
+        }
+      }
+      if (nl < 0) break;
+      if (!this.droppingLine && emitSamples) {
+        const fastN = this._parseAsciiCsvLine(this._line, this.length);
+        if (fastN > 0) {
+          if (targetRing.pushFixed(this._scratch, fastN, null, timestampMs)) count++;
+        } else if (fastN === -2) {
+          const parsed = parseFireWaterLine(this.decoder.decode(this._line.subarray(0, this.length)));
+          if (parsed && targetRing.push(parsed.values, parsed.names, timestampMs)) count++;
+        }
+      }
+      this.length = 0;
+      this.droppingLine = false;
+      start = nl + 1;
+    }
+    return count;
+  }
 }
 
 export class JustFloatParser {
   constructor() {
     this._frame = new Uint8Array(JUSTFLOAT_MAX_FRAME);
     this._view = new DataView(this._frame.buffer);
+    this._scratch = new Float64Array(WF_MAX_CHANNELS);
     this.reset();
   }
   get buf() { return this._frame.subarray(0, this.length); }
@@ -186,29 +282,149 @@ export class JustFloatParser {
   feed(bytes) {
     const out = [];
     if (!bytes || !bytes.length) return out;
-    for (let i = 0; i < bytes.length; i++) {
-      const b = bytes[i];
+    const len = bytes.length;
+    let i = 0;
+    // Drain any partial frame / resync boundary byte-by-byte until cleanly aligned.
+    while (i < len && (this.length > 0 || this.droppingFrame || this.tailSeen > 0)) {
+      const b = bytes[i++];
       this.tailWord = ((this.tailWord << 8) | b) >>> 0;
-      this.tailSeen = Math.min(4, this.tailSeen + 1);
+      if (this.tailSeen < 4) this.tailSeen++;
       if (!this.droppingFrame) {
-        if (this.length < this._frame.length) this._frame[this.length++] = b;
+        if (this.length < JUSTFLOAT_MAX_FRAME) this._frame[this.length++] = b;
         else { this.length = 0; this.droppingFrame = true; }
       }
-      if (this.tailSeen !== 4 || this.tailWord !== JUSTFLOAT_TAIL_WORD) continue;
-      const frameLength = this.length - 4;
-      if (!this.droppingFrame && frameLength >= 4 && frameLength % 4 === 0) {
-        const values = [];
-        let valid = true;
-        for (let off = 0; off < frameLength; off += 4) {
-          const v = this._view.getFloat32(off, true);
-          if (!Number.isFinite(v)) { valid = false; break; }
-          values.push(v);
+      if (this.tailSeen === 4 && this.tailWord === JUSTFLOAT_TAIL_WORD) {
+        const frameLength = this.length - 4;
+        if (!this.droppingFrame && frameLength >= 4 && (frameLength & 3) === 0) {
+          const chCount = frameLength >> 2;
+          const values = new Array(chCount);
+          let valid = true;
+          for (let c = 0; c < chCount; c++) {
+            const v = this._view.getFloat32(c << 2, true);
+            if (!Number.isFinite(v)) { valid = false; break; }
+            values[c] = v;
+          }
+          if (valid) out.push({ values, names: null });
         }
-        if (valid) out.push({ values, names: null });
+        this.reset();
+        break;
       }
-      this.reset();
+    }
+    if (i >= len) return out;
+    // SIMD-accelerated indexOf(0x7f) bulk scan for aligned frames inside bytes.
+    let dv = null;
+    let frameStart = i;
+    while (i < len) {
+      const p = bytes.indexOf(0x7f, i);
+      if (p < 0) {
+        const rem = len - frameStart;
+        if (rem > JUSTFLOAT_MAX_FRAME) {
+          this.length = 0;
+          this.droppingFrame = true;
+        } else if (rem > 0) {
+          this._frame.set(bytes.subarray(frameStart, len), 0);
+          this.length = rem;
+        }
+        const tailStart = Math.max(frameStart, len - 4);
+        let tw = 0;
+        for (let t = tailStart; t < len; t++) tw = ((tw << 8) | bytes[t]) >>> 0;
+        this.tailWord = tw;
+        this.tailSeen = len - tailStart;
+        return out;
+      }
+      if (p >= frameStart + 3 && bytes[p - 1] === 0x80 && bytes[p - 2] === 0x00 && bytes[p - 3] === 0x00) {
+        const frameLength = (p - 3) - frameStart;
+        if (frameLength >= 4 && frameLength <= WF_MAX_CHANNELS * 4 && (frameLength & 3) === 0) {
+          if (!dv) dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+          const chCount = frameLength >> 2;
+          const values = new Array(chCount);
+          let valid = true;
+          for (let c = 0; c < chCount; c++) {
+            const v = dv.getFloat32(frameStart + (c << 2), true);
+            if (!Number.isFinite(v)) { valid = false; break; }
+            values[c] = v;
+          }
+          if (valid) out.push({ values, names: null });
+        }
+        frameStart = p + 1;
+        i = p + 1;
+      } else {
+        i = p + 1;
+      }
     }
     return out;
+  }
+  feedRing(bytes, targetRing, timestampMs, emitSamples = true) {
+    if (!bytes || !bytes.length) return 0;
+    const len = bytes.length;
+    const scratch = this._scratch;
+    let count = 0;
+    let i = 0;
+    while (i < len && (this.length > 0 || this.droppingFrame || this.tailSeen > 0)) {
+      const b = bytes[i++];
+      this.tailWord = ((this.tailWord << 8) | b) >>> 0;
+      if (this.tailSeen < 4) this.tailSeen++;
+      if (!this.droppingFrame) {
+        if (this.length < JUSTFLOAT_MAX_FRAME) this._frame[this.length++] = b;
+        else { this.length = 0; this.droppingFrame = true; }
+      }
+      if (this.tailSeen === 4 && this.tailWord === JUSTFLOAT_TAIL_WORD) {
+        const frameLength = this.length - 4;
+        if (emitSamples && !this.droppingFrame && frameLength >= 4 && (frameLength & 3) === 0) {
+          const chCount = frameLength >> 2;
+          let valid = true;
+          for (let c = 0; c < chCount; c++) {
+            const v = this._view.getFloat32(c << 2, true);
+            if (!Number.isFinite(v)) { valid = false; break; }
+            scratch[c] = v;
+          }
+          if (valid && targetRing.pushFixed(scratch, chCount, null, timestampMs)) count++;
+        }
+        this.reset();
+        break;
+      }
+    }
+    if (i >= len) return count;
+    let dv = null;
+    let frameStart = i;
+    while (i < len) {
+      const p = bytes.indexOf(0x7f, i);
+      if (p < 0) {
+        const rem = len - frameStart;
+        if (rem > JUSTFLOAT_MAX_FRAME) {
+          this.length = 0;
+          this.droppingFrame = true;
+        } else if (rem > 0) {
+          this._frame.set(bytes.subarray(frameStart, len), 0);
+          this.length = rem;
+        }
+        const tailStart = Math.max(frameStart, len - 4);
+        let tw = 0;
+        for (let t = tailStart; t < len; t++) tw = ((tw << 8) | bytes[t]) >>> 0;
+        this.tailWord = tw;
+        this.tailSeen = len - tailStart;
+        return count;
+      }
+      if (p >= frameStart + 3 && bytes[p - 1] === 0x80 && bytes[p - 2] === 0x00 && bytes[p - 3] === 0x00) {
+        const frameLength = (p - 3) - frameStart;
+        if (emitSamples && frameLength >= 4 && frameLength <= WF_MAX_CHANNELS * 4 && (frameLength & 3) === 0) {
+          if (!dv) dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+          const chCount = frameLength >> 2;
+          let valid = true;
+          for (let c = 0; c < chCount; c++) {
+            const v = dv.getFloat32(frameStart + (c << 2), true);
+            if (!Number.isFinite(v)) { valid = false; break; }
+            scratch[c] = v;
+          }
+          if (valid && targetRing.pushFixed(scratch, chCount, null, timestampMs)) count++;
+        }
+        frameStart = p + 1;
+        i = p + 1;
+      } else {
+        i = p + 1;
+      }
+    }
+    return count;
   }
 }
 
@@ -272,7 +488,10 @@ export function validateCustomFrameConfig(config = defaultCustomFrameConfig()) {
 }
 
 export class CustomFrameParser {
-  constructor(config = defaultCustomFrameConfig()) { this.setConfig(config); }
+  constructor(config = defaultCustomFrameConfig()) {
+    this._scratch = new Float64Array(8);
+    this.setConfig(config);
+  }
   get buf() { return this._frame.subarray(0, this.length); }
   reset() { this.length = 0; this.headerMatch = 0; }
   discardPartial() { this.reset(); }
@@ -285,6 +504,11 @@ export class CustomFrameParser {
     this.checksum = checked.config?.checksum || '';
     this.checksumSkip = checked.config?.checksumSkip ?? 0;
     this.fields = checked.config?.fields || [];
+    this._compiled = this.fields.map((f) => ({
+      read: CUSTOM_FIELD_TYPES[f.type].read, offset: f.offset, scale: f.scale, name: f.name,
+    }));
+    this._fieldNames = this.fields.map((f) => f.name);
+    this._csLen = this.checksum ? (this.checksum === 'sum8' || this.checksum === 'xor8' ? 1 : 2) : 0;
     this._frame = new Uint8Array(this.frameLength);
     this._replay = new Uint8Array(this.frameLength);
     this._view = new DataView(this._frame.buffer);
@@ -297,19 +521,32 @@ export class CustomFrameParser {
     this.reset();
     return checked;
   }
-  _decodeFrame(out) {
-    const csLen = this.checksum ? (this.checksum === 'sum8' || this.checksum === 'xor8' ? 1 : 2) : 0;
+  _decodeToScratch() {
+    const csLen = this._csLen;
     if (csLen) {
       const res = computeChecksum(this._frame.subarray(0, this.frameLength - csLen), this.checksum, this.checksumSkip);
-      if (res.error || res.suffix.some((b, i) => b !== this._frame[this.frameLength - csLen + i])) return false;
+      if (res.error) return false;
+      const base = this.frameLength - csLen;
+      for (let i = 0; i < csLen; i++) if (res.suffix[i] !== this._frame[base + i]) return false;
     }
-    const values = [];
-    const names = [];
-    for (const f of this.fields) {
-      const v = CUSTOM_FIELD_TYPES[f.type].read(this._view, f.offset) * f.scale;
+    const compiled = this._compiled;
+    const scratch = this._scratch;
+    for (let i = 0; i < compiled.length; i++) {
+      const f = compiled[i];
+      const v = f.read(this._view, f.offset) * f.scale;
       if (!Number.isFinite(v)) return false;
-      values.push(v);
-      names.push(f.name);
+      scratch[i] = v;
+    }
+    return true;
+  }
+  _decodeFrame(out) {
+    if (!this._decodeToScratch()) return false;
+    const n = this._compiled.length;
+    const values = new Array(n);
+    const names = new Array(n);
+    for (let i = 0; i < n; i++) {
+      values[i] = this._scratch[i];
+      names[i] = this._fieldNames[i];
     }
     out.push({ values, names });
     return true;
@@ -331,17 +568,54 @@ export class CustomFrameParser {
     this.reset();
     for (let i = 1; i < this.frameLength; i++) this._consume(this._replay[i], out);
   }
+  _consumeRing(b, targetRing, timestampMs, emitSamples) {
+    if (this.length) {
+      this._frame[this.length++] = b;
+    } else {
+      while (this.headerMatch && b !== this.header[this.headerMatch]) this.headerMatch = this._prefix[this.headerMatch - 1];
+      if (b === this.header[this.headerMatch]) this.headerMatch++;
+      if (this.headerMatch !== this.header.length) return 0;
+      this._frame.set(this.header);
+      this.length = this.header.length;
+      this.headerMatch = 0;
+    }
+    if (this.length < this.frameLength) return 0;
+    if (this._decodeToScratch()) {
+      this.reset();
+      if (emitSamples && targetRing.pushFixed(this._scratch, this._compiled.length, this._fieldNames, timestampMs)) return 1;
+      return 0;
+    }
+    this._replay.set(this._frame);
+    this.reset();
+    let count = 0;
+    for (let i = 1; i < this.frameLength; i++) count += this._consumeRing(this._replay[i], targetRing, timestampMs, emitSamples);
+    return count;
+  }
   feed(bytes) {
     const out = [];
     if (!bytes || !bytes.length || this.configError) return out;
     for (let i = 0; i < bytes.length; i++) this._consume(bytes[i], out);
     return out;
   }
+  feedRing(bytes, targetRing, timestampMs, emitSamples = true) {
+    if (!bytes || !bytes.length || this.configError) return 0;
+    let count = 0;
+    for (let i = 0; i < bytes.length; i++) count += this._consumeRing(bytes[i], targetRing, timestampMs, emitSamples);
+    return count;
+  }
 }
 
 // ============================================================================
-// 2. 固定容量 Float64Array 环形缓冲区（默认 50000 点、上限 100000 点，O(1) 写入）
+// 2. 固定容量 Float64Array 环形缓冲区（默认 50000 点、上限 100000 点，O(1) 写入 +
+//    两级无损 Min-Max 块级金字塔：L1=16 点 / L2=256 点，O(1) 增量标脏，渲染零失真）
 // ============================================================================
+
+const BLK1_SHIFT = 3;                  // 8 samples per L1 block (cuts unaligned head/tail scans in half)
+const BLK1_SIZE = 1 << BLK1_SHIFT;
+const BLK1_MASK = BLK1_SIZE - 1;
+const BLK2_SHIFT = 7;                  // 128 samples (16 L1 blocks) per L2 superblock
+const BLK2_SIZE = 1 << BLK2_SHIFT;
+const BLK2_MASK = BLK2_SIZE - 1;
 
 export class WaveformRing {
   constructor(capacity = WF_CAPACITY) {
@@ -360,6 +634,19 @@ export class WaveformRing {
     this.writeIndex = 0;
     this.count = 0;
     this.totalSamples = 0;
+    this._maxActiveCh = 0;
+
+    this._nBlk1 = (capacity + BLK1_MASK) >>> BLK1_SHIFT;
+    this._nBlk2 = (capacity + BLK2_MASK) >>> BLK2_SHIFT;
+    this._b1Min = Array.from({ length: WF_MAX_CHANNELS }, () => new Float64Array(this._nBlk1).fill(Infinity));
+    this._b1Max = Array.from({ length: WF_MAX_CHANNELS }, () => new Float64Array(this._nBlk1).fill(-Infinity));
+    this._b1Flags = Array.from({ length: WF_MAX_CHANNELS }, () => new Uint8Array(this._nBlk1).fill(2));
+    this._b1Dirty = Array.from({ length: WF_MAX_CHANNELS }, () => new Uint8Array(this._nBlk1));
+    this._b2Min = Array.from({ length: WF_MAX_CHANNELS }, () => new Float64Array(this._nBlk2).fill(Infinity));
+    this._b2Max = Array.from({ length: WF_MAX_CHANNELS }, () => new Float64Array(this._nBlk2).fill(-Infinity));
+    this._b2Flags = Array.from({ length: WF_MAX_CHANNELS }, () => new Uint8Array(this._nBlk2).fill(2));
+    this._dirtyLo = new Int32Array(WF_MAX_CHANNELS).fill(this._nBlk1);
+    this._dirtyHi = new Int32Array(WF_MAX_CHANNELS).fill(-1);
   }
   clear() {
     this.timestamps.fill(0);
@@ -371,39 +658,205 @@ export class WaveformRing {
       this.latest[c] = NaN;
       this.min[c] = Infinity;
       this.max[c] = -Infinity;
+      this._b1Min[c].fill(Infinity);
+      this._b1Max[c].fill(-Infinity);
+      this._b1Flags[c].fill(2);
+      this._b1Dirty[c].fill(0);
+      this._b2Min[c].fill(Infinity);
+      this._b2Max[c].fill(-Infinity);
+      this._b2Flags[c].fill(2);
+      this._dirtyLo[c] = this._nBlk1;
+      this._dirtyHi[c] = -1;
     }
     this.writeIndex = 0;
     this.count = 0;
     this.totalSamples = 0;
+    this._maxActiveCh = 0;
   }
-  push(values, names = null, timestampMs = Date.now()) {
-    const n = Math.min(values?.length || 0, WF_MAX_CHANNELS);
+  pushFixed(values, rawLen, names = null, timestampMs = Date.now()) {
+    const n = rawLen < WF_MAX_CHANNELS ? rawLen : WF_MAX_CHANNELS;
     let hasValue = false;
     for (let c = 0; c < n; c++) if (Number.isFinite(values[c])) { hasValue = true; break; }
     if (!hasValue) return false;
     const idx = this.writeIndex;
+    const blk = idx >>> BLK1_SHIFT;
     this.timestamps[idx] = Number.isFinite(timestampMs) ? timestampMs : Date.now();
-    for (let c = 0; c < WF_MAX_CHANNELS; c++) {
-      if (c < n && Number.isFinite(values[c])) {
+    if (n > this._maxActiveCh) this._maxActiveCh = n;
+    const limit = this._maxActiveCh;
+    const series = this.series;
+    const active = this.active;
+    const latest = this.latest;
+    const mins = this.min;
+    const maxs = this.max;
+    const b1Dirty = this._b1Dirty;
+    const dirtyLo = this._dirtyLo;
+    const dirtyHi = this._dirtyHi;
+    for (let c = 0; c < limit; c++) {
+      if (c < n) {
         const v = values[c];
-        this.series[c][idx] = v;
-        this.active[c] = true;
-        this.latest[c] = v;
-        if (v < this.min[c]) this.min[c] = v;
-        if (v > this.max[c]) this.max[c] = v;
-        if (names && names[c]) this.names[c] = String(names[c]);
+        if (Number.isFinite(v)) {
+          series[c][idx] = v;
+          active[c] = true;
+          latest[c] = v;
+          if (v < mins[c]) mins[c] = v;
+          if (v > maxs[c]) maxs[c] = v;
+          if (names && names[c]) this.names[c] = String(names[c]);
+        } else {
+          series[c][idx] = NaN;
+        }
       } else {
-        this.series[c][idx] = NaN;
+        series[c][idx] = NaN;
       }
+      b1Dirty[c][blk] = 1;
+      if (blk < dirtyLo[c]) dirtyLo[c] = blk;
+      if (blk > dirtyHi[c]) dirtyHi[c] = blk;
     }
-    this.writeIndex = (idx + 1) % this.capacity;
+    const nextIdx = idx + 1;
+    this.writeIndex = nextIdx === this.capacity ? 0 : nextIdx;
     if (this.count < this.capacity) this.count++;
     this.totalSamples++;
     return true;
   }
+  push(values, names = null, timestampMs = Date.now()) {
+    return this.pushFixed(values, values ? values.length : 0, names, timestampMs);
+  }
+  ensureBlocks(c) {
+    const lo = this._dirtyLo[c];
+    const hi = this._dirtyHi[c];
+    if (lo > hi) return;
+    const arr = this.series[c];
+    const cap = this.capacity;
+    const b1Min = this._b1Min[c];
+    const b1Max = this._b1Max[c];
+    const b1Flags = this._b1Flags[c];
+    const b1Dirty = this._b1Dirty[c];
+    const b2Min = this._b2Min[c];
+    const b2Max = this._b2Max[c];
+    const b2Flags = this._b2Flags[c];
+    const nBlk1 = this._nBlk1;
+    let lastL2 = -1;
+    for (let b = lo; b <= hi; b++) {
+      if (!b1Dirty[b]) continue;
+      b1Dirty[b] = 0;
+      const p0 = b << BLK1_SHIFT;
+      const p1 = p0 + BLK1_SIZE < cap ? p0 + BLK1_SIZE : cap;
+      let mn = Infinity;
+      let mx = -Infinity;
+      let flags = 0;
+      for (let p = p0; p < p1; p++) {
+        const v = arr[p];
+        if (v === v) { // fast finite check (series stores only finite numbers or NaN)
+          flags |= 1;
+          if (v < mn) mn = v;
+          if (v > mx) mx = v;
+        } else {
+          flags |= 2;
+        }
+      }
+      b1Min[b] = mn;
+      b1Max[b] = mx;
+      b1Flags[b] = flags;
+      const b2 = b >>> 4;
+      if (b2 !== lastL2) {
+        if (lastL2 >= 0) this._rebuildL2(lastL2, nBlk1, b1Min, b1Max, b1Flags, b2Min, b2Max, b2Flags);
+        lastL2 = b2;
+      }
+    }
+    if (lastL2 >= 0) this._rebuildL2(lastL2, nBlk1, b1Min, b1Max, b1Flags, b2Min, b2Max, b2Flags);
+    this._dirtyLo[c] = nBlk1;
+    this._dirtyHi[c] = -1;
+  }
+  _rebuildL2(b2, nBlk1, b1Min, b1Max, b1Flags, b2Min, b2Max, b2Flags) {
+    const start1 = b2 << 4;
+    const end1 = start1 + 16 < nBlk1 ? start1 + 16 : nBlk1;
+    let mn = Infinity;
+    let mx = -Infinity;
+    let flags = 0;
+    for (let b = start1; b < end1; b++) {
+      const f = b1Flags[b];
+      flags |= f;
+      if (f & 1) {
+        if (b1Min[b] < mn) mn = b1Min[b];
+        if (b1Max[b] > mx) mx = b1Max[b];
+      }
+    }
+    b2Min[b2] = mn;
+    b2Max[b2] = mx;
+    b2Flags[b2] = flags;
+  }
+  rangeMinMax(c, start, end) {
+    this.ensureBlocks(c);
+    const len = end - start;
+    if (len <= 0) return { lo: Infinity, hi: -Infinity };
+    const arr = this.series[c];
+    const b1Min = this._b1Min[c];
+    const b1Max = this._b1Max[c];
+    const b1Flags = this._b1Flags[c];
+    const b2Min = this._b2Min[c];
+    const b2Max = this._b2Max[c];
+    const b2Flags = this._b2Flags[c];
+    const cap = this.capacity;
+    let lo = Infinity;
+    let hi = -Infinity;
+    const scanSpan = (p0, p1) => {
+      let p = p0;
+      const headEnd = Math.min(p1, (p + BLK1_MASK) & ~BLK1_MASK);
+      while (p < headEnd) {
+        const v = arr[p++];
+        if (v === v) { if (v < lo) lo = v; if (v > hi) hi = v; }
+      }
+      if (p < p1) {
+        const b1End = p1 >>> BLK1_SHIFT;
+        let b1 = p >>> BLK1_SHIFT;
+        if (b1 < b1End) {
+          const b1ToL2 = Math.min(b1End, (b1 + 15) & ~15);
+          while (b1 < b1ToL2) {
+            if (b1Flags[b1] & 1) {
+              if (b1Min[b1] < lo) lo = b1Min[b1];
+              if (b1Max[b1] > hi) hi = b1Max[b1];
+            }
+            b1++;
+          }
+          if (b1 < b1End) {
+            const b2End = b1End >>> 4;
+            let b2 = b1 >>> 4;
+            while (b2 < b2End) {
+              if (b2Flags[b2] & 1) {
+                if (b2Min[b2] < lo) lo = b2Min[b2];
+                if (b2Max[b2] > hi) hi = b2Max[b2];
+              }
+              b2++;
+            }
+            b1 = b2 << 4;
+            while (b1 < b1End) {
+              if (b1Flags[b1] & 1) {
+                if (b1Min[b1] < lo) lo = b1Min[b1];
+                if (b1Max[b1] > hi) hi = b1Max[b1];
+              }
+              b1++;
+            }
+          }
+          p = b1End << BLK1_SHIFT;
+        }
+        while (p < p1) {
+          const v = arr[p++];
+          if (v === v) { if (v < lo) lo = v; if (v > hi) hi = v; }
+        }
+      }
+    };
+    const physStart = this.count < cap ? start : (this.writeIndex + start) % cap;
+    if (physStart + len <= cap) {
+      scanSpan(physStart, physStart + len);
+    } else {
+      scanSpan(physStart, cap);
+      scanSpan(0, physStart + len - cap);
+    }
+    return { lo, hi };
+  }
   ringIndex(logicalIdx) {
     if (this.count < this.capacity) return logicalIdx;
-    return (this.writeIndex + logicalIdx) % this.capacity;
+    const idx = this.writeIndex + logicalIdx;
+    return idx >= this.capacity ? idx - this.capacity : idx;
   }
   oldestSeq() { return this.totalSamples - this.count; }
   logicalFromSeq(seq) {
@@ -413,7 +866,7 @@ export class WaveformRing {
   }
   activeChannels() {
     const list = [];
-    for (let c = 0; c < WF_MAX_CHANNELS; c++) if (this.active[c]) list.push(c);
+    for (let c = 0; c < this._maxActiveCh; c++) if (this.active[c]) list.push(c);
     return list;
   }
   toCsv(nameFn = null, valueFn = null) {
@@ -489,11 +942,127 @@ let dragging = null;
 let scrubDrag = null;
 let dirty = true;
 let toolbarDirty = true;
+let domDirty = true;
 let rafId = 0;
+let domFlushTimer = 0;
+let liveDrawTimer = 0;
+let lastDrawMs = 0;
+let lastDomMs = 0;
 let legendBuiltMask = '';
 let canvasError = '';
 let initialized = false;
+let cachedPalette = null;
+let cachedCanvasW = 0;
+let cachedCanvasH = 0;
+let lastXAxisMs = 0;
+let cachedXLabels = null;
+let cachedXLabelsMode = '';
 let lastLayout = { padL: 14, padR: 74, padT: 18, padB: 30, plotW: 552, plotH: 312, w: 640, h: 360 };
+const DOM_THROTTLE_MS = 80;
+const XAXIS_THROTTLE_MS = 200; // smooth 5 Hz X-axis timestamp refresh so static 2D background stays cached 95% of frames!
+const LIVE_DRAW_INTERVAL_MS = 16; // smooth 60 FPS streaming cap (avoids 165/240 Hz GPU saturation); interactions stay instant
+
+// Hardware-accelerated WebGL curve layer + transparent 2D overlay (auto-falls back to Canvas2D in headless/Node tests)
+let glLayer = null; // { glCanvas, gl, prog, vbo, aPos, uScale, uColor, verts, vboCap, ovCanvas, ovCtx, ovHasContent, lastBgKey, lost }
+const rgbaCache = new Map();
+
+function hexToRgba(hex) {
+  let c = rgbaCache.get(hex);
+  if (c) return c;
+  const s = typeof hex === 'string' && hex.startsWith('#') && hex.length === 7 ? hex : '#007aff';
+  c = [
+    parseInt(s.slice(1, 3), 16) / 255,
+    parseInt(s.slice(3, 5), 16) / 255,
+    parseInt(s.slice(5, 7), 16) / 255,
+    1,
+  ];
+  rgbaCache.set(hex, c);
+  return c;
+}
+
+function initGlResources(gl) {
+  const vs = gl.createShader(gl.VERTEX_SHADER);
+  gl.shaderSource(vs, 'attribute vec2 a_pos; uniform vec2 u_scale; void main(){ gl_Position = vec4(a_pos.x * u_scale.x - 1.0, a_pos.y * u_scale.y + 1.0, 0.0, 1.0); }');
+  gl.compileShader(vs);
+  if (!gl.getShaderParameter(vs, gl.COMPILE_STATUS)) return null;
+  const fs = gl.createShader(gl.FRAGMENT_SHADER);
+  gl.shaderSource(fs, 'precision mediump float; uniform vec4 u_color; void main(){ gl_FragColor = u_color; }');
+  gl.compileShader(fs);
+  if (!gl.getShaderParameter(fs, gl.COMPILE_STATUS)) return null;
+  const prog = gl.createProgram();
+  gl.attachShader(prog, vs);
+  gl.attachShader(prog, fs);
+  gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) return null;
+  const vbos = [gl.createBuffer(), gl.createBuffer()];
+  const initFloats = 262144; // 1 MB fixed ping-pong VBOs (zero D3D11 reallocations & zero stalls!)
+  const verts = new Float32Array(initFloats);
+  for (let i = 0; i < 2; i++) {
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbos[i]);
+    gl.bufferData(gl.ARRAY_BUFFER, verts.byteLength, gl.DYNAMIC_DRAW);
+  }
+  gl.useProgram(prog);
+  const aPos = gl.getAttribLocation(prog, 'a_pos');
+  gl.enableVertexAttribArray(aPos);
+  gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+  const uScale = gl.getUniformLocation(prog, 'u_scale');
+  const uColor = gl.getUniformLocation(prog, 'u_color');
+  gl.disable(gl.DEPTH_TEST);
+  gl.disable(gl.CULL_FACE);
+  gl.disable(gl.BLEND); // all channel curves are 100% opaque -> skip GPU read-modify-write blending
+  return { prog, vbos, vboIdx: 0, aPos, uScale, uColor, verts, vboCaps: [initFloats, initFloats], draws: [] };
+}
+
+function ensureGlLayer(baseCanvas) {
+  if (glLayer === false) return null;
+  if (glLayer) {
+    if (glLayer.lost) return null;
+    return glLayer;
+  }
+  if (typeof WebGLRenderingContext === 'undefined' || !baseCanvas || !baseCanvas.parentNode || typeof document.createElement !== 'function') {
+    glLayer = false;
+    return null;
+  }
+  const glCanvas = document.createElement('canvas');
+  glCanvas.className = 'wf-canvas wf-layer-gl';
+  glCanvas.setAttribute('aria-hidden', 'true');
+  const opts = { alpha: true, antialias: true, depth: false, stencil: false, preserveDrawingBuffer: false, powerPreference: 'high-performance' };
+  const gl = glCanvas.getContext('webgl2', opts) || glCanvas.getContext('webgl', opts);
+  if (!gl) {
+    glLayer = false;
+    return null;
+  }
+  const res = initGlResources(gl);
+  if (!res) {
+    glLayer = false;
+    return null;
+  }
+  const ovCanvas = document.createElement('canvas');
+  ovCanvas.className = 'wf-canvas wf-layer-ov';
+  ovCanvas.setAttribute('aria-hidden', 'true');
+  const ovCtx = ovCanvas.getContext('2d', { alpha: true });
+  if (!ovCtx) {
+    glLayer = false;
+    return null;
+  }
+  baseCanvas.parentNode.append(glCanvas, ovCanvas);
+  glLayer = { glCanvas, gl, ...res, ovCanvas, ovCtx, ovHasContent: false, lastBgKey: '', lost: false };
+  glCanvas.addEventListener('webglcontextlost', (e) => {
+    e.preventDefault();
+    if (glLayer) { glLayer.lost = true; glLayer.lastBgKey = ''; }
+  });
+  glCanvas.addEventListener('webglcontextrestored', () => {
+    if (!glLayer) return;
+    const restored = initGlResources(glLayer.gl);
+    if (restored) {
+      Object.assign(glLayer, restored);
+      glLayer.lost = false;
+      glLayer.lastBgKey = '';
+      scheduleDraw(true);
+    }
+  });
+  return glLayer;
+}
 
 function channelDisplayName(c) {
   return channelPrefs[c]?.customName || ring.names[c] || `CH${c}`;
@@ -527,18 +1096,25 @@ export function waveformSourceKey(channelId, source = null) {
   return JSON.stringify([channelId, 'stream']);
 }
 
+let fastStreamKey = null;
+let fastStreamEntry = null;
+
 function rememberResync(key, channelId, peerId = null) {
   if (!resyncSources.has(key) && resyncSources.size >= WF_MAX_STREAMS) resyncSources.delete(resyncSources.keys().next().value);
   resyncSources.set(key, { channelId, peerId });
 }
 
 function discardSource(chId, source) {
+  fastStreamKey = null;
+  fastStreamEntry = null;
   const key = waveformSourceKey(chId, source);
   parsers.delete(key);
   rememberResync(key, chId, source?.peerId || null);
 }
 
 function getSourceParser(chId, source) {
+  const isPlainStream = !source || (!source.peerId && !source.remoteAddress);
+  if (isPlainStream && fastStreamKey === chId && fastStreamEntry) return fastStreamEntry.parser;
   const key = waveformSourceKey(chId, source);
   let entry = parsers.get(key);
   if (entry) parsers.delete(key);
@@ -550,10 +1126,13 @@ function getSourceParser(chId, source) {
     entry = { channelId: chId, peerId: source?.peerId || null, parser };
   }
   parsers.set(key, entry);
+  if (isPlainStream) { fastStreamKey = chId; fastStreamEntry = entry; }
   return entry.parser;
 }
 
 function resetAllParsers(requireBoundary = false) {
+  fastStreamKey = null;
+  fastStreamEntry = null;
   if (requireBoundary) {
     for (const [key, entry] of parsers) rememberResync(key, entry.channelId, entry.peerId);
   } else resyncSources.clear();
@@ -561,6 +1140,7 @@ function resetAllParsers(requireBoundary = false) {
 }
 
 function resetChannelParser(chId, peerId = null) {
+  if (fastStreamKey === chId) { fastStreamKey = null; fastStreamEntry = null; }
   for (const map of [parsers, resyncSources]) {
     for (const [key, entry] of map) {
       if (entry.channelId === chId && (peerId === null || entry.peerId === peerId)) map.delete(key);
@@ -616,36 +1196,90 @@ function fmtAxisTime(relMs, spanMs) {
   return `${Math.round(relMs)}ms`;
 }
 
-function scheduleDraw() {
-  dirty = true;
-  if (!isWaveformVisible() || rafId || typeof requestAnimationFrame !== 'function') return;
-  rafId = requestAnimationFrame(() => {
-    rafId = 0;
-    if (!dirty || !isWaveformVisible()) return;
-    dirty = false;
-    if (toolbarDirty) {
-      toolbarDirty = false;
-      updateToolbarDom();
-    }
-    try {
-      drawCanvas();
-      canvasError = '';
-    } catch {
-      canvasError = '波形画布暂不可用，请检查浏览器 Canvas 支持';
-    }
+function refreshCanvasSize() {
+  const canvas = $('wf-canvas');
+  if (!canvas) return;
+  cachedCanvasW = canvas.clientWidth;
+  cachedCanvasH = canvas.clientHeight;
+}
+
+function runScheduledFrame() {
+  rafId = 0;
+  if (!dirty || !isWaveformVisible()) return;
+  dirty = false;
+  lastDrawMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  if (liveDrawTimer) { clearTimeout(liveDrawTimer); liveDrawTimer = 0; }
+  if (toolbarDirty) {
+    toolbarDirty = false;
+    domDirty = true;
+    updateToolbarDom();
+  }
+  try {
+    drawCanvas();
+    canvasError = '';
+  } catch {
+    canvasError = '波形画布暂不可用，请检查浏览器 Canvas 支持';
+    domDirty = true;
+  }
+  const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const activeCount = ring._maxActiveCh;
+  const shouldUpdateDom = domDirty || lastDomMs === 0 || (now - lastDomMs >= DOM_THROTTLE_MS)
+    || (activeCount > 0 && !legendBuiltMask);
+  if (shouldUpdateDom) {
+    domDirty = false;
+    lastDomMs = now;
+    if (domFlushTimer) { clearTimeout(domFlushTimer); domFlushTimer = 0; }
     renderTimeline();
     renderCursorReadout();
     renderLegend();
-  });
+  } else if (!domFlushTimer) {
+    domFlushTimer = setTimeout(() => {
+      domFlushTimer = 0;
+      if (!isWaveformVisible()) return;
+      lastDomMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      renderTimeline();
+      renderCursorReadout();
+      renderLegend();
+    }, DOM_THROTTLE_MS);
+    if (domFlushTimer && typeof domFlushTimer.unref === 'function') domFlushTimer.unref();
+  }
+}
+
+function scheduleDraw(forceDom = true) {
+  dirty = true;
+  if (forceDom) domDirty = true;
+  if (!isWaveformVisible() || rafId || typeof requestAnimationFrame !== 'function') return;
+  // On high-refresh-rate monitors (120/144/165/240 Hz), pace passive live-stream redraws
+  // to a silky 60 FPS so the main thread & GPU stay mostly idle for instant clicks and tab switches.
+  // Interactive actions (forceDom === true: drag/zoom/hover/tab switch) render on the very next VSync.
+  if (!forceDom && lastDrawMs > 0) {
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const wait = LIVE_DRAW_INTERVAL_MS - (now - lastDrawMs);
+    if (wait > 1.5) {
+      if (!liveDrawTimer) {
+        liveDrawTimer = setTimeout(() => {
+          liveDrawTimer = 0;
+          if (dirty && isWaveformVisible() && !rafId) {
+            rafId = requestAnimationFrame(runScheduledFrame);
+          }
+        }, wait);
+        if (liveDrawTimer && typeof liveDrawTimer.unref === 'function') liveDrawTimer.unref();
+      }
+      return;
+    }
+  }
+  if (liveDrawTimer) { clearTimeout(liveDrawTimer); liveDrawTimer = 0; }
+  rafId = requestAnimationFrame(runScheduledFrame);
 }
 
 function renderToolbar() {
   ensureListeningContext();
   toolbarDirty = true;
-  scheduleDraw();
+  scheduleDraw(true);
 }
 
 function readThemePalette() {
+  if (cachedPalette) return cachedPalette;
   const st = typeof getComputedStyle === 'function'
     ? getComputedStyle(document.documentElement)
     : null;
@@ -653,7 +1287,7 @@ function readThemePalette() {
   const dark = document.documentElement.getAttribute('data-theme') === 'dark'
     || (!document.documentElement.getAttribute('data-theme')
       && typeof matchMedia === 'function' && matchMedia('(prefers-color-scheme: dark)').matches);
-  return {
+  cachedPalette = {
     bg: get('--panel', dark ? '#191c24' : '#ffffff'),
     grid: get('--line', dark ? '#272c3a' : '#e7eaf2'),
     axis: get('--line-2', dark ? '#363d50' : '#d4dae8'),
@@ -667,6 +1301,7 @@ function readThemePalette() {
     cursorBand: dark ? 'rgba(0, 122, 255, 0.12)' : 'rgba(0, 122, 255, 0.07)',
     tooltipBg: dark ? 'rgba(20, 22, 29, 0.94)' : 'rgba(255, 255, 255, 0.96)',
   };
+  return cachedPalette;
 }
 
 function visibleSlice() {
@@ -718,15 +1353,14 @@ function computeYRange(start, end, activeChs) {
   if (!autoScale) return { yMin: yMinLock, yMax: yMaxLock };
   let lo = Infinity;
   let hi = -Infinity;
-  for (const c of activeChs) {
+  for (let i = 0; i < activeChs.length; i++) {
+    const c = activeChs[i];
     if (!ring.visible[c]) continue;
-    const arr = ring.series[c];
-    for (let i = start; i < end; i++) {
-      const v = transformValue(c, arr[ring.ringIndex(i)]);
-      if (!Number.isFinite(v)) continue;
-      if (v < lo) lo = v;
-      if (v > hi) hi = v;
-    }
+    const raw = ring.rangeMinMax(c, start, end);
+    if (raw.lo > raw.hi) continue;
+    const b = transformBounds(c, raw.lo, raw.hi);
+    if (Number.isFinite(b.lo) && b.lo < lo) lo = b.lo;
+    if (Number.isFinite(b.hi) && b.hi > hi) hi = b.hi;
   }
   return paddedWaveformRange(lo, hi);
 }
@@ -866,93 +1500,643 @@ function getCursorStats() {
   return { seq1: cursorSeq1, seq2: cursorSeq2, idx1, idx2, r1, r2, ts1, ts2, dtMs, freqHz, dSeq };
 }
 
-function drawSeriesCurve(ctx, c, start, visibleCount, padL, padT, plotW, plotH, span, yMin, yMax) {
-  const arr = ring.series[c];
-  ctx.strokeStyle = channelColor(c);
-  ctx.lineWidth = 1.8;
-  ctx.lineJoin = 'round';
-  ctx.beginPath();
+function ensureGlVertCapacity(layer, neededFloats) {
+  if (neededFloats <= layer.verts.length) return;
+  let nextCap = layer.verts.length;
+  while (nextCap < neededFloats) nextCap <<= 1;
+  const next = new Float32Array(nextCap);
+  next.set(layer.verts);
+  layer.verts = next;
+}
 
-  // 大窗口（如 50000 点）按像素列做 Min-Max 峰值包络降采样：不丢任何尖峰，且 O(plotW) 恒定渲染开销。
+// Appends channel c's GPU triangles contiguously at offset `vStart` in `layer.verts` and returns new offset.
+// All visible channels are uploaded in ONE single `STREAM_DRAW` bufferData call (zero D3D11/ANGLE stalls!).
+function appendSeriesWebGL(layer, vStart, c, start, visibleCount, padL, padT, plotW, plotH, span, yMin, yMax) {
+  if (visibleCount <= 0) return vStart;
+  ring.ensureBlocks(c);
+  const arr = ring.series[c];
+  const cap = ring.capacity;
+  const wrapped = ring.count >= cap;
+  const writeIdx = ring.writeIndex;
+  const pref = channelPrefs[c];
+  const gain = pref ? pref.gain : 1;
+  const offset = pref ? pref.offset : 0;
+  const noTransform = gain === 1 && offset === 0;
+  const ySpan = yMax - yMin;
+  const fastY = Number.isFinite(ySpan) && ySpan > 0 && Number.isFinite(gain) && Number.isFinite(offset);
+  const invSpanPlotH = fastY ? plotH / ySpan : 0;
+  const yBot = padT + plotH;
+  const halfW = 0.9; // crisp 1.8 px stroke matching Canvas2D
+
+  let v = vStart;
+
   if (visibleCount > plotW * 2) {
     const cols = Math.max(1, Math.floor(plotW));
-    let penDown = false;
-    let curCol = -1;
-    let firstY = NaN, minY = Infinity, maxY = -Infinity, lastY = NaN;
-    const flushCol = () => {
-      if (curCol < 0 || !Number.isFinite(firstY)) return;
-      const x = padL + curCol + 0.5;
-      const emitPt = (py) => {
-        if (!penDown) { ctx.moveTo(x, py); penDown = true; }
-        else ctx.lineTo(x, py);
-      };
-      emitPt(firstY);
-      if (minY !== firstY && minY !== lastY) emitPt(minY);
-      if (maxY !== firstY && maxY !== lastY && maxY !== minY) emitPt(maxY);
-      if (lastY !== firstY) emitPt(lastY);
-    };
-    for (let k = 0; k < visibleCount; k++) {
-      const col = Math.min(cols - 1, Math.floor((k * cols) / span));
-      const v = transformValue(c, arr[ring.ringIndex(start + k)]);
-      if (col !== curCol) {
-        flushCol();
-        curCol = col;
-        firstY = NaN; minY = Infinity; maxY = -Infinity; lastY = NaN;
+    ensureGlVertCapacity(layer, vStart + (cols + 4) * 12);
+    const verts = layer.verts;
+    const b1Min = ring._b1Min[c];
+    const b1Max = ring._b1Max[c];
+    const b1Flags = ring._b1Flags[c];
+    const b2Min = ring._b2Min[c];
+    const b2Max = ring._b2Max[c];
+    const b2Flags = ring._b2Flags[c];
+    const samplesPerCol = visibleCount / cols;
+    const useL2 = samplesPerCol >= BLK2_SIZE;
+
+    let prevValid = false;
+    let prevMinY = 0;
+    let prevMaxY = 0;
+    let runActive = false;
+    let runX0 = 0;
+    let runX1 = 0;
+    let runY0 = 0;
+    let runY1 = 0;
+
+    for (let col = 0; col < cols; col++) {
+      const k0 = (col * samplesPerCol) | 0;
+      let k1 = ((col + 1) * samplesPerCol) | 0;
+      if (k1 > visibleCount) k1 = visibleCount;
+      if (k1 <= k0) continue;
+
+      const log0 = start + k0;
+      const colLen = k1 - k0;
+      let p0 = wrapped ? (writeIdx + log0) : log0;
+      if (p0 >= cap) p0 -= cap;
+      const split = p0 + colLen > cap;
+
+      let rawLo = Infinity;
+      let rawHi = -Infinity;
+      for (let seg = 0; seg < (split ? 2 : 1); seg++) {
+        let p = seg === 0 ? p0 : 0;
+        const s1 = seg === 0 ? (split ? cap : p0 + colLen) : (p0 + colLen - cap);
+        const headEnd = ((p + BLK1_MASK) & ~BLK1_MASK);
+        const hLim = headEnd < s1 ? headEnd : s1;
+        while (p < hLim) {
+          const val = arr[p++];
+          if (val === val) { if (val < rawLo) rawLo = val; if (val > rawHi) rawHi = val; }
+        }
+        if (p < s1) {
+          const b1End = s1 >>> BLK1_SHIFT;
+          let b1 = p >>> BLK1_SHIFT;
+          if (b1 < b1End) {
+            if (!useL2) {
+              while (b1 < b1End) {
+                if (b1Flags[b1] & 1) {
+                  const mn = b1Min[b1]; const mx = b1Max[b1];
+                  if (mn < rawLo) rawLo = mn;
+                  if (mx > rawHi) rawHi = mx;
+                }
+                b1++;
+              }
+            } else {
+              const b1ToL2Raw = (b1 + 15) & ~15;
+              const b1ToL2 = b1ToL2Raw < b1End ? b1ToL2Raw : b1End;
+              while (b1 < b1ToL2) {
+                if (b1Flags[b1] & 1) {
+                  const mn = b1Min[b1]; const mx = b1Max[b1];
+                  if (mn < rawLo) rawLo = mn;
+                  if (mx > rawHi) rawHi = mx;
+                }
+                b1++;
+              }
+              if (b1 < b1End) {
+                const b2End = b1End >>> 4;
+                let b2 = b1 >>> 4;
+                while (b2 < b2End) {
+                  if (b2Flags[b2] & 1) {
+                    const mn = b2Min[b2]; const mx = b2Max[b2];
+                    if (mn < rawLo) rawLo = mn;
+                    if (mx > rawHi) rawHi = mx;
+                  }
+                  b2++;
+                }
+                b1 = b2 << 4;
+                while (b1 < b1End) {
+                  if (b1Flags[b1] & 1) {
+                    const mn = b1Min[b1]; const mx = b1Max[b1];
+                    if (mn < rawLo) rawLo = mn;
+                    if (mx > rawHi) rawHi = mx;
+                  }
+                  b1++;
+                }
+              }
+            }
+            p = b1End << BLK1_SHIFT;
+          }
+          while (p < s1) {
+            const val = arr[p++];
+            if (val === val) { if (val < rawLo) rawLo = val; if (val > rawHi) rawHi = val; }
+          }
+        }
       }
-      if (!Number.isFinite(v)) {
-        if (Number.isFinite(firstY)) { flushCol(); firstY = NaN; minY = Infinity; maxY = -Infinity; lastY = NaN; }
-        penDown = false;
+
+      if (rawLo > rawHi) {
+        if (runActive) {
+          verts[v++] = runX0; verts[v++] = runY0;
+          verts[v++] = runX1; verts[v++] = runY0;
+          verts[v++] = runX0; verts[v++] = runY1;
+          verts[v++] = runX1; verts[v++] = runY0;
+          verts[v++] = runX1; verts[v++] = runY1;
+          verts[v++] = runX0; verts[v++] = runY1;
+          runActive = false;
+        }
+        prevValid = false;
         continue;
       }
-      const py = padT + (1 - waveformYRatio(v, yMin, yMax)) * plotH;
-      if (!Number.isFinite(firstY)) firstY = py;
-      if (py < minY) minY = py;
-      if (py > maxY) maxY = py;
-      lastY = py;
+
+      let yA, yB;
+      if (fastY) {
+        const vLo = noTransform ? rawLo : rawLo * gain + offset;
+        const vHi = noTransform ? rawHi : rawHi * gain + offset;
+        yA = vLo <= yMin ? yBot : vLo >= yMax ? padT : padT + (yMax - vLo) * invSpanPlotH;
+        yB = vHi <= yMin ? yBot : vHi >= yMax ? padT : padT + (yMax - vHi) * invSpanPlotH;
+      } else {
+        const vLo = transformValue(c, rawLo);
+        const vHi = transformValue(c, rawHi);
+        yA = padT + (1 - waveformYRatio(vLo, yMin, yMax)) * plotH;
+        yB = padT + (1 - waveformYRatio(vHi, yMin, yMax)) * plotH;
+      }
+      const minY = yA < yB ? yA : yB;
+      const maxY = yA > yB ? yA : yB;
+      let top = minY;
+      let bot = maxY;
+      if (prevValid) {
+        if (minY > prevMaxY) top = prevMaxY;
+        else if (maxY < prevMinY) bot = prevMinY;
+      }
+      prevValid = true;
+      prevMinY = minY;
+      prevMaxY = maxY;
+
+      const x0 = padL + col + 0.5 - halfW;
+      const x1 = padL + col + 0.5 + halfW;
+      const y0 = top - halfW;
+      const y1 = bot + halfW;
+
+      if (runActive && Math.abs(y0 - runY0) < 0.15 && Math.abs(y1 - runY1) < 0.15) {
+        runX1 = x1;
+      } else {
+        if (runActive) {
+          verts[v++] = runX0; verts[v++] = runY0;
+          verts[v++] = runX1; verts[v++] = runY0;
+          verts[v++] = runX0; verts[v++] = runY1;
+          verts[v++] = runX1; verts[v++] = runY0;
+          verts[v++] = runX1; verts[v++] = runY1;
+          verts[v++] = runX0; verts[v++] = runY1;
+        }
+        runActive = true;
+        runX0 = x0;
+        runX1 = x1;
+        runY0 = y0;
+        runY1 = y1;
+      }
     }
-    flushCol();
+    if (runActive) {
+      verts[v++] = runX0; verts[v++] = runY0;
+      verts[v++] = runX1; verts[v++] = runY0;
+      verts[v++] = runX0; verts[v++] = runY1;
+      verts[v++] = runX1; verts[v++] = runY0;
+      verts[v++] = runX1; verts[v++] = runY1;
+      verts[v++] = runX0; verts[v++] = runY1;
+    }
+  } else {
+    ensureGlVertCapacity(layer, vStart + (visibleCount + 2) * 12);
+    const verts = layer.verts;
+    const xStep = plotW / span;
+    let hasPrev = false;
+    let prevX = 0;
+    let prevY = 0;
+    let prevConnected = false;
+
+    for (let k = 0; k < visibleCount; k++) {
+      let r = wrapped ? (writeIdx + start + k) : (start + k);
+      if (r >= cap) r -= cap;
+      const raw = arr[r];
+      if (raw !== raw) {
+        if (hasPrev && !prevConnected) {
+          verts[v++] = prevX - 1.1; verts[v++] = prevY - 1.1;
+          verts[v++] = prevX + 1.1; verts[v++] = prevY - 1.1;
+          verts[v++] = prevX - 1.1; verts[v++] = prevY + 1.1;
+          verts[v++] = prevX + 1.1; verts[v++] = prevY - 1.1;
+          verts[v++] = prevX + 1.1; verts[v++] = prevY + 1.1;
+          verts[v++] = prevX - 1.1; verts[v++] = prevY + 1.1;
+        }
+        hasPrev = false;
+        prevConnected = false;
+        continue;
+      }
+      let y;
+      if (fastY) {
+        const val = noTransform ? raw : raw * gain + offset;
+        y = val <= yMin ? yBot : val >= yMax ? padT : padT + (yMax - val) * invSpanPlotH;
+      } else {
+        const val = transformValue(c, raw);
+        if (!Number.isFinite(val)) { hasPrev = false; prevConnected = false; continue; }
+        y = padT + (1 - waveformYRatio(val, yMin, yMax)) * plotH;
+      }
+      const x = padL + k * xStep;
+      if (hasPrev) {
+        const dx = x - prevX;
+        const dy = y - prevY;
+        const segLen = Math.hypot(dx, dy);
+        if (segLen > 1e-4) {
+          const inv = halfW / segLen;
+          const nx = -dy * inv;
+          const ny = dx * inv;
+          verts[v++] = prevX + nx; verts[v++] = prevY + ny;
+          verts[v++] = prevX - nx; verts[v++] = prevY - ny;
+          verts[v++] = x + nx;     verts[v++] = y + ny;
+          verts[v++] = x + nx;     verts[v++] = y + ny;
+          verts[v++] = prevX - nx; verts[v++] = prevY - ny;
+          verts[v++] = x - nx;     verts[v++] = y - ny;
+          prevConnected = true;
+        }
+      } else {
+        prevConnected = false;
+      }
+      prevX = x;
+      prevY = y;
+      hasPrev = true;
+    }
+    if (hasPrev && !prevConnected) {
+      verts[v++] = prevX - 1.1; verts[v++] = prevY - 1.1;
+      verts[v++] = prevX + 1.1; verts[v++] = prevY - 1.1;
+      verts[v++] = prevX - 1.1; verts[v++] = prevY + 1.1;
+      verts[v++] = prevX + 1.1; verts[v++] = prevY - 1.1;
+      verts[v++] = prevX + 1.1; verts[v++] = prevY + 1.1;
+      verts[v++] = prevX - 1.1; verts[v++] = prevY + 1.1;
+    }
+  }
+  return v;
+}
+
+function drawSeriesCurve(ctx, c, start, visibleCount, padL, padT, plotW, plotH, span, yMin, yMax) {
+  if (visibleCount <= 0) return;
+  ring.ensureBlocks(c);
+  const arr = ring.series[c];
+  const cap = ring.capacity;
+  const wrapped = ring.count >= cap;
+  const writeIdx = ring.writeIndex;
+  const pref = channelPrefs[c];
+  const gain = pref ? pref.gain : 1;
+  const offset = pref ? pref.offset : 0;
+  const noTransform = gain === 1 && offset === 0;
+  const ySpan = yMax - yMin;
+  const fastY = Number.isFinite(ySpan) && ySpan > 0 && Number.isFinite(gain) && Number.isFinite(offset);
+  const invSpanPlotH = fastY ? plotH / ySpan : 0;
+  const yBot = padT + plotH;
+
+  ctx.strokeStyle = channelColor(c);
+  ctx.lineWidth = 1.8;
+
+  // 大窗口（如 50000–100000 点）按像素列使用两级 Min-Max 块金字塔降采样：
+  // 零闭包、零取模、零尖峰丢失，含 NaN 的参差多通道同样走 O(1) 金字塔绝不回退暴力扫描。
+  if (visibleCount > plotW * 2) {
+    ctx.lineJoin = 'bevel';
+    ctx.beginPath();
+    const cols = Math.max(1, Math.floor(plotW));
+    const b1Min = ring._b1Min[c];
+    const b1Max = ring._b1Max[c];
+    const b1Flags = ring._b1Flags[c];
+    const b2Min = ring._b2Min[c];
+    const b2Max = ring._b2Max[c];
+    const b2Flags = ring._b2Flags[c];
+    const samplesPerCol = visibleCount / cols;
+
+    let penDown = false;
+    let lastEmitY = NaN;
+    let runStartY = NaN;
+    let runPendingX = NaN;
+    let runPendingY = NaN;
+    let hasPendingRun = false;
+
+    for (let col = 0; col < cols; col++) {
+      const k0 = (col * samplesPerCol) | 0;
+      let k1 = ((col + 1) * samplesPerCol) | 0;
+      if (k1 > visibleCount) k1 = visibleCount;
+      if (k1 <= k0) continue;
+
+      const x = padL + col + 0.5;
+      const log0 = start + k0;
+      const colLen = k1 - k0;
+      let p0 = wrapped ? (writeIdx + log0) : log0;
+      if (p0 >= cap) p0 -= cap;
+      const split = p0 + colLen > cap;
+
+      let rawLo = Infinity;
+      let rawHi = -Infinity;
+
+      for (let seg = 0; seg < (split ? 2 : 1); seg++) {
+        let p = seg === 0 ? p0 : 0;
+        const s1 = seg === 0 ? (split ? cap : p0 + colLen) : (p0 + colLen - cap);
+        const headEnd = ((p + BLK1_MASK) & ~BLK1_MASK);
+        const hLim = headEnd < s1 ? headEnd : s1;
+        while (p < hLim) {
+          const v = arr[p++];
+          if (v === v) { if (v < rawLo) rawLo = v; if (v > rawHi) rawHi = v; }
+        }
+        if (p < s1) {
+          const b1End = s1 >>> BLK1_SHIFT;
+          let b1 = p >>> BLK1_SHIFT;
+          if (b1 < b1End) {
+            const b1ToL2Raw = (b1 + 15) & ~15;
+            const b1ToL2 = b1ToL2Raw < b1End ? b1ToL2Raw : b1End;
+            while (b1 < b1ToL2) {
+              if (b1Flags[b1] & 1) {
+                const mn = b1Min[b1]; const mx = b1Max[b1];
+                if (mn < rawLo) rawLo = mn;
+                if (mx > rawHi) rawHi = mx;
+              }
+              b1++;
+            }
+            if (b1 < b1End) {
+              const b2End = b1End >>> 4;
+              let b2 = b1 >>> 4;
+              while (b2 < b2End) {
+                if (b2Flags[b2] & 1) {
+                  const mn = b2Min[b2]; const mx = b2Max[b2];
+                  if (mn < rawLo) rawLo = mn;
+                  if (mx > rawHi) rawHi = mx;
+                }
+                b2++;
+              }
+              b1 = b2 << 4;
+              while (b1 < b1End) {
+                if (b1Flags[b1] & 1) {
+                  const mn = b1Min[b1]; const mx = b1Max[b1];
+                  if (mn < rawLo) rawLo = mn;
+                  if (mx > rawHi) rawHi = mx;
+                }
+                b1++;
+              }
+            }
+            p = b1End << BLK1_SHIFT;
+          }
+          while (p < s1) {
+            const v = arr[p++];
+            if (v === v) { if (v < rawLo) rawLo = v; if (v > rawHi) rawHi = v; }
+          }
+        }
+      }
+
+      if (rawLo <= rawHi) {
+        let yA, yB;
+        if (fastY) {
+          const vLo = noTransform ? rawLo : rawLo * gain + offset;
+          const vHi = noTransform ? rawHi : rawHi * gain + offset;
+          yA = vLo <= yMin ? yBot : vLo >= yMax ? padT : padT + (yMax - vLo) * invSpanPlotH;
+          yB = vHi <= yMin ? yBot : vHi >= yMax ? padT : padT + (yMax - vHi) * invSpanPlotH;
+        } else {
+          const vLo = transformValue(c, rawLo);
+          const vHi = transformValue(c, rawHi);
+          yA = padT + (1 - waveformYRatio(vLo, yMin, yMax)) * plotH;
+          yB = padT + (1 - waveformYRatio(vHi, yMin, yMax)) * plotH;
+        }
+        const minY = yA < yB ? yA : yB;
+        const maxY = yA > yB ? yA : yB;
+
+        if (maxY - minY < 0.35) {
+          const midY = (minY + maxY) * 0.5;
+          if (!penDown) {
+            ctx.moveTo(x, midY);
+            penDown = true;
+            lastEmitY = midY;
+            runStartY = midY;
+            hasPendingRun = false;
+          } else if (Math.abs(midY - runStartY) < 0.08 && Math.abs(midY - lastEmitY) < 0.08) {
+            runPendingX = x;
+            runPendingY = midY;
+            hasPendingRun = true;
+          } else {
+            if (hasPendingRun) { ctx.lineTo(runPendingX, runPendingY); hasPendingRun = false; }
+            ctx.lineTo(x, midY);
+            lastEmitY = midY;
+            runStartY = midY;
+          }
+        } else {
+          if (hasPendingRun) { ctx.lineTo(runPendingX, runPendingY); lastEmitY = runPendingY; hasPendingRun = false; }
+          if (!penDown) {
+            ctx.moveTo(x, minY);
+            ctx.lineTo(x, maxY);
+            penDown = true;
+            lastEmitY = maxY;
+          } else if (lastEmitY <= (minY + maxY) * 0.5) {
+            ctx.lineTo(x, minY);
+            ctx.lineTo(x, maxY);
+            lastEmitY = maxY;
+          } else {
+            ctx.lineTo(x, maxY);
+            ctx.lineTo(x, minY);
+            lastEmitY = minY;
+          }
+          runStartY = NaN;
+        }
+      } else {
+        if (hasPendingRun) { ctx.lineTo(runPendingX, runPendingY); lastEmitY = runPendingY; hasPendingRun = false; }
+        runStartY = NaN;
+        penDown = false;
+      }
+    }
+    if (hasPendingRun) ctx.lineTo(runPendingX, runPendingY);
     ctx.stroke();
     return;
   }
 
+  ctx.lineJoin = 'round';
+  ctx.beginPath();
   const xStep = plotW / span;
   let penDown = false;
   for (let k = 0; k < visibleCount; k++) {
-    const v = transformValue(c, arr[ring.ringIndex(start + k)]);
-    if (!Number.isFinite(v)) { penDown = false; continue; }
+    const r = wrapped ? (writeIdx + start + k) % cap : (start + k);
+    const raw = arr[r];
+    if (raw !== raw) { penDown = false; continue; }
+    let y;
+    if (fastY) {
+      const v = noTransform ? raw : raw * gain + offset;
+      y = v <= yMin ? yBot : v >= yMax ? padT : padT + (yMax - v) * invSpanPlotH;
+    } else {
+      const v = transformValue(c, raw);
+      if (!Number.isFinite(v)) { penDown = false; continue; }
+      y = padT + (1 - waveformYRatio(v, yMin, yMax)) * plotH;
+    }
     const x = padL + k * xStep;
-    const y = padT + (1 - waveformYRatio(v, yMin, yMax)) * plotH;
     if (!penDown) { ctx.moveTo(x, y); penDown = true; }
     else ctx.lineTo(x, y);
   }
   ctx.stroke();
 }
 
+function drawOverlayLayer(oCtx, activeChs, start, visibleCount, xStep, baseSeq, padL, padR, padT, plotW, plotH, yMin, yMax, pal, cStats) {
+  if (cStats) {
+    const cx1 = padL + (cStats.idx1 - start) * xStep;
+    const cx2 = padL + (cStats.idx2 - start) * xStep;
+    const leftX = Math.max(padL, Math.min(cx1, cx2));
+    const rightX = Math.min(padL + plotW, Math.max(cx1, cx2));
+    if (rightX > leftX) {
+      oCtx.fillStyle = pal.cursorBand;
+      oCtx.fillRect(leftX, padT, rightX - leftX, plotH);
+    }
+    const drawVLine = (cx, rIdx, color, tag) => {
+      if (!Number.isFinite(cx) || cx < padL - 1 || cx > padL + plotW + 1) return;
+      oCtx.save();
+      oCtx.setLineDash([5, 3]);
+      oCtx.strokeStyle = color;
+      oCtx.lineWidth = 1.5;
+      oCtx.beginPath();
+      oCtx.moveTo(cx, padT);
+      oCtx.lineTo(cx, padT + plotH);
+      oCtx.stroke();
+      oCtx.restore();
+
+      for (const c of activeChs) {
+        if (!ring.visible[c]) continue;
+        const v = transformValue(c, ring.series[c][rIdx]);
+        if (!Number.isFinite(v)) continue;
+        const py = padT + (1 - waveformYRatio(v, yMin, yMax)) * plotH;
+        if (py >= padT && py <= padT + plotH) {
+          oCtx.fillStyle = channelColor(c);
+          oCtx.strokeStyle = pal.bg;
+          oCtx.lineWidth = 1.5;
+          oCtx.beginPath();
+          oCtx.arc(cx, py, 4, 0, Math.PI * 2);
+          oCtx.fill();
+          oCtx.stroke();
+        }
+      }
+
+      const tagW = 24;
+      const tagH = 16;
+      const tx = Math.max(padL + 2, Math.min(padL + plotW - tagW - 2, cx - tagW / 2));
+      oCtx.fillStyle = color;
+      oCtx.beginPath();
+      oCtx.roundRect ? oCtx.roundRect(tx, padT + 2, tagW, tagH, 4) : oCtx.rect(tx, padT + 2, tagW, tagH);
+      oCtx.fill();
+      oCtx.fillStyle = '#ffffff';
+      oCtx.font = 'bold 10px "Cascadia Mono", Consolas, monospace';
+      oCtx.textAlign = 'center';
+      oCtx.textBaseline = 'middle';
+      oCtx.fillText(tag, tx + tagW / 2, padT + 2 + tagH / 2);
+    };
+    drawVLine(cx1, cStats.r1, pal.cursor1, 'V1');
+    drawVLine(cx2, cStats.r2, pal.cursor2, 'V2');
+  }
+
+  if (crosshair
+      && crosshair.x >= padL && crosshair.x <= padL + plotW
+      && crosshair.y >= padT && crosshair.y <= padT + plotH
+      && visibleCount > 0) {
+    const k = Math.max(0, Math.min(visibleCount - 1, Math.round((crosshair.x - padL) / xStep)));
+    const snapX = padL + k * xStep;
+    const rIdx = ring.ringIndex(start + k);
+    const seqNo = baseSeq + k;
+    const tsUs = String(Math.round(ring.timestamps[rIdx]) * 1000);
+
+    oCtx.save();
+    oCtx.setLineDash([4, 4]);
+    oCtx.strokeStyle = pal.muted;
+    oCtx.lineWidth = 1;
+    oCtx.beginPath();
+    oCtx.moveTo(snapX, padT);
+    oCtx.lineTo(snapX, padT + plotH);
+    oCtx.moveTo(padL, crosshair.y);
+    oCtx.lineTo(padL + plotW, crosshair.y);
+    oCtx.stroke();
+    oCtx.restore();
+
+    const yRatioHover = 1 - (crosshair.y - padT) / plotH;
+    const yValHover = interpolateWaveformRange(yMin, yMax, yRatioHover);
+    if (Number.isFinite(yValHover)) {
+      const yTxt = fmtCompact(yValHover);
+      const pillW = padR - 6;
+      const pillH = 18;
+      const py = Math.max(padT, Math.min(padT + plotH - pillH, crosshair.y - pillH / 2));
+      oCtx.fillStyle = pal.accent;
+      oCtx.beginPath();
+      oCtx.roundRect ? oCtx.roundRect(padL + plotW + 3, py, pillW, pillH, 4) : oCtx.rect(padL + plotW + 3, py, pillW, pillH);
+      oCtx.fill();
+      oCtx.fillStyle = '#ffffff';
+      oCtx.font = '10.5px "Cascadia Mono", Consolas, monospace';
+      oCtx.textAlign = 'left';
+      oCtx.textBaseline = 'middle';
+      oCtx.fillText(yTxt, padL + plotW + 7, py + pillH / 2);
+    }
+
+    if (!dragging || dragging.kind === 'none') {
+      const rows = [`#${seqNo}  ${fmtTime(tsUs)}`];
+      for (const c of activeChs) {
+        if (!ring.visible[c]) continue;
+        const v = transformValue(c, ring.series[c][rIdx]);
+        if (!Number.isFinite(v)) continue;
+        const py = padT + (1 - waveformYRatio(v, yMin, yMax)) * plotH;
+        if (py >= padT && py <= padT + plotH) {
+          oCtx.fillStyle = channelColor(c);
+          oCtx.beginPath();
+          oCtx.arc(snapX, py, 3.5, 0, Math.PI * 2);
+          oCtx.fill();
+        }
+        rows.push({ color: channelColor(c), text: `${channelDisplayName(c)}: ${fmtVal(v)}` });
+      }
+
+      oCtx.font = '11px "Cascadia Mono", Consolas, monospace';
+      let boxW = oCtx.measureText(rows[0]).width + 20;
+      for (let i = 1; i < rows.length; i++) {
+        boxW = Math.max(boxW, oCtx.measureText(rows[i].text).width + 30);
+      }
+      const lineH = 16;
+      const boxH = 12 + rows.length * lineH;
+      let bx = snapX + 14;
+      if (bx + boxW > padL + plotW) bx = snapX - boxW - 14;
+      bx = Math.max(padL + 4, bx);
+      const by = Math.max(padT + 4, Math.min(padT + plotH - boxH - 4, crosshair.y - boxH / 2));
+
+      oCtx.fillStyle = pal.tooltipBg;
+      oCtx.strokeStyle = pal.axis;
+      oCtx.lineWidth = 1;
+      oCtx.beginPath();
+      oCtx.roundRect ? oCtx.roundRect(bx, by, boxW, boxH, 8) : oCtx.rect(bx, by, boxW, boxH);
+      oCtx.fill();
+      oCtx.stroke();
+
+      oCtx.textAlign = 'left';
+      oCtx.textBaseline = 'middle';
+      oCtx.fillStyle = pal.muted;
+      oCtx.fillText(rows[0], bx + 9, by + 6 + lineH * 0.5);
+      for (let i = 1; i < rows.length; i++) {
+        const cy = by + 6 + lineH * (i + 0.5);
+        oCtx.fillStyle = rows[i].color;
+        oCtx.fillRect(bx + 9, cy - 4, 8, 8);
+        oCtx.fillStyle = pal.text;
+        oCtx.fillText(rows[i].text, bx + 22, cy);
+      }
+    }
+  }
+}
+
 function drawCanvas() {
   const canvas = $('wf-canvas');
   if (!canvas || typeof canvas.getContext !== 'function') return;
-  const ctx = canvas.getContext('2d');
+  const ctx = canvas.getContext('2d', { alpha: false });
   if (!ctx) throw new Error('Canvas 2D unavailable');
 
   const dimension = (v, fallback, minimum) => Number.isFinite(v) && v > 0 ? Math.min(16384, Math.max(minimum, v)) : fallback;
-  const w = dimension(canvas.clientWidth, 640, 240);
-  const h = dimension(canvas.clientHeight, 360, 180);
+  if (!(cachedCanvasW > 0 && cachedCanvasH > 0)) refreshCanvasSize();
+  const w = dimension(cachedCanvasW || canvas.clientWidth, 640, 240);
+  const h = dimension(cachedCanvasH || canvas.clientHeight, 360, 180);
   const rawDpr = typeof window !== 'undefined' ? window.devicePixelRatio : 1;
   const requestedDpr = Number.isFinite(rawDpr) ? Math.min(3, Math.max(1, rawDpr)) : 1;
   const dpr = Math.min(requestedDpr, 8192 / w, 8192 / h, Math.sqrt(16777216 / (w * h)));
   const bw = Math.max(1, Math.floor(w * dpr));
   const bh = Math.max(1, Math.floor(h * dpr));
+  const layer = ensureGlLayer(canvas);
+  const useWebGL = !!layer;
+
   if (canvas.width !== bw || canvas.height !== bh) {
     canvas.width = bw;
     canvas.height = bh;
+    if (layer) layer.lastBgKey = '';
   }
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
   const pal = readThemePalette();
-  ctx.fillStyle = pal.bg;
-  ctx.fillRect(0, 0, w, h);
-
-  // 右侧 Y 轴布局（与 VOFA+ 保持一致，紧邻右侧数据栏）
   const padL = 14;
   const padR = 76;
   const padT = 18;
@@ -970,279 +2154,226 @@ function drawCanvas() {
   const yTicks = 6;
   const xTicks = 8;
   const metrics = computeWaveformMetrics(start, end, yMin, yMax, xTicks, yTicks);
-
-  // 悬停轴区轻淡高亮，提示可直接滚轮缩放/拖拽平移
-  if (hoverZone === 'yAxis' || dragging?.kind === 'yAxis') {
-    ctx.fillStyle = pal.axisHover;
-    ctx.fillRect(padL + plotW, padT, padR - 2, plotH);
-  } else if (hoverZone === 'xAxis' || dragging?.kind === 'xAxis') {
-    ctx.fillStyle = pal.axisHover;
-    ctx.fillRect(padL, padT + plotH, plotW, padB - 2);
-  }
-
-  // 网格线与刻度（虚线内网 + 实线外框）
-  ctx.font = '11px "Cascadia Mono", Consolas, monospace';
-  ctx.lineWidth = 1;
-
-  for (let i = 0; i <= yTicks; i++) {
-    const ratio = i / yTicks;
-    const y = Math.round(padT + ratio * plotH) + 0.5;
-    const isBorder = i === 0 || i === yTicks;
-    ctx.save();
-    if (!isBorder) ctx.setLineDash([2, 3]);
-    ctx.strokeStyle = isBorder ? pal.axis : pal.grid;
-    ctx.beginPath();
-    ctx.moveTo(padL, y);
-    ctx.lineTo(padL + plotW, y);
-    ctx.stroke();
-    ctx.restore();
-
-    // 右侧 Y 轴刻度线与标签
-    ctx.strokeStyle = pal.axis;
-    ctx.beginPath();
-    ctx.moveTo(padL + plotW, y);
-    ctx.lineTo(padL + plotW + 4, y);
-    ctx.stroke();
-
-    const val = interpolateWaveformRange(yMin, yMax, 1 - ratio);
-    ctx.fillStyle = hoverZone === 'yAxis' ? pal.text : pal.muted;
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(fmtCompact(val), padL + plotW + 7, y);
-  }
-
   const visibleCount = end - start;
   const xStep = plotW / span;
   const useTimeAxis = xMode === 'time' && Number.isFinite(metrics.spanMs) && metrics.spanMs > 0 && visibleCount > 1;
   const baseSeq = ring.oldestSeq() + start;
+  const isEmpty = ring.count === 0 || !activeChs.length;
 
-  for (let i = 0; i <= xTicks; i++) {
-    const ratio = i / xTicks;
-    const x = Math.round(padL + ratio * plotW) + 0.5;
-    const isBorder = i === 0 || i === xTicks;
+  const yLabels = new Array(yTicks + 1);
+  for (let i = 0; i <= yTicks; i++) {
+    yLabels[i] = fmtCompact(interpolateWaveformRange(yMin, yMax, 1 - i / yTicks));
+  }
+  const nowFrameMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const xModeSig = `${xMode}|${span}|${panOffset}|${paused ? 1 : 0}|${isEmpty ? 1 : 0}`;
+  const reuseXLabels = useWebGL && !paused && panOffset === 0 && cachedXLabels
+    && cachedXLabelsMode === xModeSig && (nowFrameMs - lastXAxisMs < XAXIS_THROTTLE_MS);
+  let xLabels;
+  if (reuseXLabels) {
+    xLabels = cachedXLabels;
+  } else {
+    xLabels = new Array(xTicks + 1);
+    for (let i = 0; i <= xTicks; i++) {
+      const ratio = i / xTicks;
+      if (useTimeAxis) {
+        const k = Math.min(visibleCount - 1, Math.max(0, Math.round(ratio * span)));
+        const t = ring.timestamps[ring.ringIndex(start + k)];
+        const relMs = Number.isFinite(t) && Number.isFinite(metrics.latestTs) ? t - metrics.latestTs : 0;
+        xLabels[i] = fmtAxisTime(relMs, metrics.spanMs);
+      } else {
+        xLabels[i] = `#${Math.max(0, Math.round(baseSeq + ratio * span))}`;
+      }
+    }
+    cachedXLabels = xLabels;
+    cachedXLabelsMode = xModeSig;
+    lastXAxisMs = nowFrameMs;
+  }
+
+  const hoverKey = hoverZone === 'yAxis' || dragging?.kind === 'yAxis' ? 'y'
+    : (hoverZone === 'xAxis' || dragging?.kind === 'xAxis' ? 'x' : '');
+  const zeroY = (yMin < 0 && yMax > 0) ? waveformYRatio(0, yMin, yMax) : null;
+  const zeroPx = (zeroY !== null && zeroY > 0.02 && zeroY < 0.98) ? (Math.round(padT + (1 - zeroY) * plotH) + 0.5) : -1;
+  const bgKey = useWebGL
+    ? `${bw}|${bh}|${dpr}|${pal.bg}|${pal.grid}|${pal.axis}|${hoverKey}|${isEmpty ? 1 : 0}|${zeroPx}|${yLabels.join(',')}|${xLabels.join(',')}`
+    : '';
+
+  if (!useWebGL || layer.lastBgKey !== bgKey) {
+    if (useWebGL) layer.lastBgKey = bgKey;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = pal.bg;
+    ctx.fillRect(0, 0, w, h);
+
+    if (hoverKey === 'y') {
+      ctx.fillStyle = pal.axisHover;
+      ctx.fillRect(padL + plotW, padT, padR - 2, plotH);
+    } else if (hoverKey === 'x') {
+      ctx.fillStyle = pal.axisHover;
+      ctx.fillRect(padL, padT + plotH, plotW, padB - 2);
+    }
+
+    ctx.font = '11px "Cascadia Mono", Consolas, monospace';
+    ctx.lineWidth = 1;
+
     ctx.save();
-    if (!isBorder) ctx.setLineDash([2, 3]);
-    ctx.strokeStyle = isBorder ? pal.axis : pal.grid;
+    ctx.setLineDash([2, 3]);
+    ctx.strokeStyle = pal.grid;
     ctx.beginPath();
-    ctx.moveTo(x, padT);
-    ctx.lineTo(x, padT + plotH);
+    for (let i = 1; i < yTicks; i++) {
+      const y = Math.round(padT + (i / yTicks) * plotH) + 0.5;
+      ctx.moveTo(padL, y);
+      ctx.lineTo(padL + plotW, y);
+    }
+    for (let i = 1; i < xTicks; i++) {
+      const x = Math.round(padL + (i / xTicks) * plotW) + 0.5;
+      ctx.moveTo(x, padT);
+      ctx.lineTo(x, padT + plotH);
+    }
     ctx.stroke();
     ctx.restore();
 
-    // 底部 X 轴刻度小线
     ctx.strokeStyle = pal.axis;
     ctx.beginPath();
-    ctx.moveTo(x, padT + plotH);
-    ctx.lineTo(x, padT + plotH + 4);
+    for (let i = 0; i <= yTicks; i++) {
+      const y = Math.round(padT + (i / yTicks) * plotH) + 0.5;
+      if (i === 0 || i === yTicks) {
+        ctx.moveTo(padL, y);
+        ctx.lineTo(padL + plotW, y);
+      }
+      ctx.moveTo(padL + plotW, y);
+      ctx.lineTo(padL + plotW + 4, y);
+    }
+    for (let i = 0; i <= xTicks; i++) {
+      const x = Math.round(padL + (i / xTicks) * plotW) + 0.5;
+      if (i === 0 || i === xTicks) {
+        ctx.moveTo(x, padT);
+        ctx.lineTo(x, padT + plotH);
+      }
+      ctx.moveTo(x, padT + plotH);
+      ctx.lineTo(x, padT + plotH + 4);
+    }
     ctx.stroke();
 
-    let label;
-    if (useTimeAxis) {
-      const k = Math.min(visibleCount - 1, Math.max(0, Math.round(ratio * span)));
-      const t = ring.timestamps[ring.ringIndex(start + k)];
-      const relMs = Number.isFinite(t) && Number.isFinite(metrics.latestTs) ? t - metrics.latestTs : 0;
-      label = fmtAxisTime(relMs, metrics.spanMs);
-    } else {
-      const sampleNo = Math.round(baseSeq + ratio * span);
-      label = `#${Math.max(0, sampleNo)}`;
+    ctx.fillStyle = hoverZone === 'yAxis' ? pal.text : pal.muted;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    for (let i = 0; i <= yTicks; i++) {
+      const y = Math.round(padT + (i / yTicks) * plotH) + 0.5;
+      ctx.fillText(yLabels[i], padL + plotW + 7, y);
     }
-    ctx.fillStyle = hoverZone === 'xAxis' ? pal.text : pal.muted;
-    ctx.textAlign = i === xTicks ? 'right' : i === 0 ? 'left' : 'center';
-    ctx.textBaseline = 'top';
-    ctx.fillText(label, x, padT + plotH + 7);
-  }
 
-  // Y = 0 零基准参考线（正负对称/三相/交流波形过零点更清晰）
-  if (yMin < 0 && yMax > 0) {
-    const zRatio = waveformYRatio(0, yMin, yMax);
-    if (zRatio !== null && zRatio > 0.02 && zRatio < 0.98) {
-      const zy = Math.round(padT + (1 - zRatio) * plotH) + 0.5;
-      ctx.save();
+    ctx.fillStyle = hoverZone === 'xAxis' ? pal.text : pal.muted;
+    ctx.textBaseline = 'top';
+    for (let i = 0; i <= xTicks; i++) {
+      const x = Math.round(padL + (i / xTicks) * plotW) + 0.5;
+      ctx.textAlign = i === xTicks ? 'right' : i === 0 ? 'left' : 'center';
+      ctx.fillText(xLabels[i], x, padT + plotH + 7);
+    }
+
+    if (zeroPx >= 0) {
       ctx.strokeStyle = pal.axis;
       ctx.lineWidth = 1.1;
       ctx.beginPath();
-      ctx.moveTo(padL, zy);
-      ctx.lineTo(padL + plotW, zy);
+      ctx.moveTo(padL, zeroPx);
+      ctx.lineTo(padL + plotW, zeroPx);
       ctx.stroke();
-      ctx.restore();
+    }
+
+    if (isEmpty) {
+      ctx.fillStyle = pal.muted;
+      ctx.font = '13px system-ui, "Microsoft YaHei UI", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('等待实时波形数据…（支持 VOFA+ FireWater / JustFloat / 自定义 Hex 帧）', padL + plotW / 2, padT + plotH / 2);
     }
   }
 
-  if (ring.count === 0 || !activeChs.length) {
-    ctx.fillStyle = pal.muted;
-    ctx.font = '13px system-ui, "Microsoft YaHei UI", sans-serif';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText('等待实时波形数据…（支持 VOFA+ FireWater / JustFloat / 自定义 Hex 帧）', padL + plotW / 2, padT + plotH / 2);
+  if (useWebGL) {
+    const { glCanvas, gl, ovCanvas, ovCtx } = layer;
+    if (glCanvas.width !== bw || glCanvas.height !== bh) {
+      glCanvas.width = bw;
+      glCanvas.height = bh;
+    }
+    gl.viewport(0, 0, bw, bh);
+    gl.disable(gl.SCISSOR_TEST);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    if (!isEmpty && visibleCount > 0) {
+      const scX = Math.max(0, Math.floor(padL * dpr));
+      const scW = Math.max(1, Math.ceil(plotW * dpr));
+      const scH = Math.max(1, Math.ceil(plotH * dpr));
+      const scY = Math.max(0, bh - Math.ceil((padT + plotH) * dpr));
+      gl.enable(gl.SCISSOR_TEST);
+      gl.scissor(scX, scY, scW, scH);
+      gl.useProgram(layer.prog);
+      const slot = layer.vboIdx ^ 1;
+      layer.vboIdx = slot;
+      gl.bindBuffer(gl.ARRAY_BUFFER, layer.vbos[slot]);
+      gl.vertexAttribPointer(layer.aPos, 2, gl.FLOAT, false, 0, 0);
+      gl.uniform2f(layer.uScale, 2 / w, -2 / h);
+      const draws = layer.draws;
+      draws.length = 0;
+      let totalFloats = 0;
+      for (let i = 0; i < activeChs.length; i++) {
+        const c = activeChs[i];
+        if (!ring.visible[c]) continue;
+        const startF = totalFloats;
+        totalFloats = appendSeriesWebGL(layer, startF, c, start, visibleCount, padL, padT, plotW, plotH, span, yMin, yMax);
+        if (totalFloats > startF) {
+          draws.push(c, startF >> 1, (totalFloats - startF) >> 1);
+        }
+      }
+      if (totalFloats > 0) {
+        if (layer.verts.length > layer.vboCaps[slot]) {
+          gl.bufferData(gl.ARRAY_BUFFER, layer.verts.byteLength, gl.DYNAMIC_DRAW);
+          layer.vboCaps[slot] = layer.verts.length;
+        }
+        // Single upload into the idle ping-pong VBO: zero buffer reallocation & zero D3D11 stall!
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, layer.verts.subarray(0, totalFloats));
+        for (let d = 0; d < draws.length; d += 3) {
+          const rgba = hexToRgba(channelColor(draws[d]));
+          gl.uniform4f(layer.uColor, rgba[0], rgba[1], rgba[2], rgba[3]);
+          gl.drawArrays(gl.TRIANGLES, draws[d + 1], draws[d + 2]);
+        }
+      }
+      gl.disable(gl.SCISSOR_TEST);
+    }
+
+    const cStats = isEmpty ? null : getCursorStats();
+    const hasHover = !isEmpty && !!(crosshair
+      && crosshair.x >= padL && crosshair.x <= padL + plotW
+      && crosshair.y >= padT && crosshair.y <= padT + plotH
+      && visibleCount > 0);
+    if (cStats || hasHover) {
+      if (ovCanvas.width !== bw || ovCanvas.height !== bh) {
+        ovCanvas.width = bw;
+        ovCanvas.height = bh;
+      }
+      ovCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ovCtx.clearRect(0, 0, w, h);
+      drawOverlayLayer(ovCtx, activeChs, start, visibleCount, xStep, baseSeq, padL, padR, padT, plotW, plotH, yMin, yMax, pal, cStats);
+      layer.ovHasContent = true;
+    } else if (layer.ovHasContent) {
+      if (ovCanvas.width === bw && ovCanvas.height === bh) {
+        ovCtx.setTransform(1, 0, 0, 1, 0, 0);
+        ovCtx.clearRect(0, 0, bw, bh);
+      }
+      layer.ovHasContent = false;
+    }
     return;
   }
 
-  // 裁剪到绘图区并渲染各通道曲线
-  ctx.save();
-  ctx.beginPath();
-  ctx.rect(padL, padT, plotW, plotH);
-  ctx.clip();
+  if (isEmpty) return;
 
-  // 双竖线游标区间阴影
+  // Canvas2D fallback (Node tests / software environments without WebGL):
+  // Y is clamped to [padT, padT+plotH] and X is within [padL, padL+plotW], so no expensive ctx.clip() needed.
   const cStats = getCursorStats();
-  let cx1 = null;
-  let cx2 = null;
-  if (cStats) {
-    cx1 = padL + (cStats.idx1 - start) * xStep;
-    cx2 = padL + (cStats.idx2 - start) * xStep;
-    const leftX = Math.max(padL, Math.min(cx1, cx2));
-    const rightX = Math.min(padL + plotW, Math.max(cx1, cx2));
-    if (rightX > leftX) {
-      ctx.fillStyle = pal.cursorBand;
-      ctx.fillRect(leftX, padT, rightX - leftX, plotH);
-    }
-  }
-
-  for (const c of activeChs) {
+  for (let i = 0; i < activeChs.length; i++) {
+    const c = activeChs[i];
     if (!ring.visible[c]) continue;
     drawSeriesCurve(ctx, c, start, visibleCount, padL, padT, plotW, plotH, span, yMin, yMax);
   }
-
-  // 双竖线游标本体与交点圆点
-  if (cStats) {
-    const drawVLine = (cx, rIdx, color, tag) => {
-      if (!Number.isFinite(cx) || cx < padL - 1 || cx > padL + plotW + 1) return;
-      ctx.save();
-      ctx.setLineDash([5, 3]);
-      ctx.strokeStyle = color;
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      ctx.moveTo(cx, padT);
-      ctx.lineTo(cx, padT + plotH);
-      ctx.stroke();
-      ctx.restore();
-
-      for (const c of activeChs) {
-        if (!ring.visible[c]) continue;
-        const v = transformValue(c, ring.series[c][rIdx]);
-        if (!Number.isFinite(v)) continue;
-        const py = padT + (1 - waveformYRatio(v, yMin, yMax)) * plotH;
-        if (py >= padT && py <= padT + plotH) {
-          ctx.fillStyle = channelColor(c);
-          ctx.strokeStyle = pal.bg;
-          ctx.lineWidth = 1.5;
-          ctx.beginPath();
-          ctx.arc(cx, py, 4, 0, Math.PI * 2);
-          ctx.fill();
-          ctx.stroke();
-        }
-      }
-
-      // 顶部可拖拽小标签 V1 / V2
-      const tagW = 24;
-      const tagH = 16;
-      const tx = Math.max(padL + 2, Math.min(padL + plotW - tagW - 2, cx - tagW / 2));
-      ctx.fillStyle = color;
-      ctx.beginPath();
-      ctx.roundRect ? ctx.roundRect(tx, padT + 2, tagW, tagH, 4) : ctx.rect(tx, padT + 2, tagW, tagH);
-      ctx.fill();
-      ctx.fillStyle = '#ffffff';
-      ctx.font = 'bold 10px "Cascadia Mono", Consolas, monospace';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(tag, tx + tagW / 2, padT + 2 + tagH / 2);
-    };
-    drawVLine(cx1, cStats.r1, pal.cursor1, 'V1');
-    drawVLine(cx2, cStats.r2, pal.cursor2, 'V2');
-  }
-  ctx.restore();
-
-  // 悬停十字准星、右侧 Y 轴实时数值标签与采样读数浮窗
-  if (crosshair
-      && crosshair.x >= padL && crosshair.x <= padL + plotW
-      && crosshair.y >= padT && crosshair.y <= padT + plotH
-      && visibleCount > 0) {
-    const k = Math.max(0, Math.min(visibleCount - 1, Math.round((crosshair.x - padL) / xStep)));
-    const snapX = padL + k * xStep;
-    const rIdx = ring.ringIndex(start + k);
-    const seqNo = baseSeq + k;
-    const tsUs = String(Math.round(ring.timestamps[rIdx]) * 1000);
-
-    ctx.save();
-    ctx.setLineDash([4, 4]);
-    ctx.strokeStyle = pal.muted;
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(snapX, padT);
-    ctx.lineTo(snapX, padT + plotH);
-    ctx.moveTo(padL, crosshair.y);
-    ctx.lineTo(padL + plotW, crosshair.y);
-    ctx.stroke();
-    ctx.restore();
-
-    // 在右侧 Y 轴上同步标出当前水平虚线对应的精确数值
-    const yRatioHover = 1 - (crosshair.y - padT) / plotH;
-    const yValHover = interpolateWaveformRange(yMin, yMax, yRatioHover);
-    if (Number.isFinite(yValHover)) {
-      const yTxt = fmtCompact(yValHover);
-      const pillW = padR - 6;
-      const pillH = 18;
-      const py = Math.max(padT, Math.min(padT + plotH - pillH, crosshair.y - pillH / 2));
-      ctx.fillStyle = pal.accent;
-      ctx.beginPath();
-      ctx.roundRect ? ctx.roundRect(padL + plotW + 3, py, pillW, pillH, 4) : ctx.rect(padL + plotW + 3, py, pillW, pillH);
-      ctx.fill();
-      ctx.fillStyle = '#ffffff';
-      ctx.font = '10.5px "Cascadia Mono", Consolas, monospace';
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(yTxt, padL + plotW + 7, py + pillH / 2);
-    }
-
-    // 悬停读数浮窗（双竖线拖拽时不遮挡）
-    if (!dragging || dragging.kind === 'none') {
-      const rows = [`#${seqNo}  ${fmtTime(tsUs)}`];
-      for (const c of activeChs) {
-        if (!ring.visible[c]) continue;
-        const v = transformValue(c, ring.series[c][rIdx]);
-        if (!Number.isFinite(v)) continue;
-        const py = padT + (1 - waveformYRatio(v, yMin, yMax)) * plotH;
-        if (py >= padT && py <= padT + plotH) {
-          ctx.fillStyle = channelColor(c);
-          ctx.beginPath();
-          ctx.arc(snapX, py, 3.5, 0, Math.PI * 2);
-          ctx.fill();
-        }
-        rows.push({ color: channelColor(c), text: `${channelDisplayName(c)}: ${fmtVal(v)}` });
-      }
-
-      ctx.font = '11px "Cascadia Mono", Consolas, monospace';
-      let boxW = ctx.measureText(rows[0]).width + 20;
-      for (let i = 1; i < rows.length; i++) {
-        boxW = Math.max(boxW, ctx.measureText(rows[i].text).width + 30);
-      }
-      const lineH = 16;
-      const boxH = 12 + rows.length * lineH;
-      let bx = snapX + 14;
-      if (bx + boxW > padL + plotW) bx = snapX - boxW - 14;
-      bx = Math.max(padL + 4, bx);
-      const by = Math.max(padT + 4, Math.min(padT + plotH - boxH - 4, crosshair.y - boxH / 2));
-
-      ctx.fillStyle = pal.tooltipBg;
-      ctx.strokeStyle = pal.axis;
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.roundRect ? ctx.roundRect(bx, by, boxW, boxH, 8) : ctx.rect(bx, by, boxW, boxH);
-      ctx.fill();
-      ctx.stroke();
-
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'middle';
-      ctx.fillStyle = pal.muted;
-      ctx.fillText(rows[0], bx + 9, by + 6 + lineH * 0.5);
-      for (let i = 1; i < rows.length; i++) {
-        const cy = by + 6 + lineH * (i + 0.5);
-        ctx.fillStyle = rows[i].color;
-        ctx.fillRect(bx + 9, cy - 4, 8, 8);
-        ctx.fillStyle = pal.text;
-        ctx.fillText(rows[i].text, bx + 22, cy);
-      }
-    }
+  if (cStats || (crosshair && crosshair.x >= padL && crosshair.x <= padL + plotW && crosshair.y >= padT && crosshair.y <= padT + plotH && visibleCount > 0)) {
+    drawOverlayLayer(ctx, activeChs, start, visibleCount, xStep, baseSeq, padL, padR, padT, plotW, plotH, yMin, yMax, pal, cStats);
   }
 }
 
@@ -1464,7 +2595,7 @@ function buildChannelCard(c) {
   const card = el('div', { class: `wf-ch-item${ring.visible[c] ? '' : ' muted'}` }, ...children);
   card.style.borderLeftColor = color;
   const li = el('li', {}, card);
-  return { li, card, dot, eyeBtn, nameNode, curNode, minNode, maxNode, vppNode, scaleNode, cursorNode };
+  return { li, card, dot, eyeBtn, nameNode, curNode, minNode, maxNode, vppNode, scaleNode, cursorNode, lastColor: color };
 }
 
 function renderLegend() {
@@ -1519,9 +2650,12 @@ function renderLegend() {
 
     if (it.nameNode.textContent !== dispName) it.nameNode.textContent = dispName;
     if (it.curNode.textContent !== current) it.curNode.textContent = current;
-    if (it.curNode.style.color !== color) it.curNode.style.color = color;
-    if (it.dot.style.backgroundColor !== color) it.dot.style.backgroundColor = color;
-    if (it.card.style.borderLeftColor !== color) it.card.style.borderLeftColor = color;
+    if (it.lastColor !== color) {
+      it.lastColor = color;
+      it.curNode.style.color = color;
+      it.dot.style.backgroundColor = color;
+      it.card.style.borderLeftColor = color;
+    }
     if (it.minNode.textContent !== minTxt) it.minNode.textContent = minTxt;
     if (it.maxNode.textContent !== maxTxt) it.maxNode.textContent = maxTxt;
     if (it.vppNode.textContent !== vppTxt) it.vppNode.textContent = vppTxt;
@@ -1761,12 +2895,10 @@ export function ingestWaveformBytes(channelId, bytes, timestampMs = Date.now(), 
   const rt = runtime(channelId);
   if (rt && rt.state !== 'running') { resetChannelParser(channelId); return 0; }
   if (protocol === 'custom' && !customValidation.ok) return 0;
-  const frames = getSourceParser(channelId, source).feed(bytes);
-  if (paused || !frames.length) return 0;
-  // 若同一次数据事件解析出多帧，保持原始事件时间（不伪造设备采样时钟）
-  for (const fr of frames) ring.push(fr.values, fr.names, timestampMs);
-  scheduleDraw();
-  return frames.length;
+  const count = getSourceParser(channelId, source).feedRing(bytes, ring, timestampMs, !paused);
+  if (paused || !count) return 0;
+  scheduleDraw(false);
+  return count;
 }
 
 export function getWaveformSnapshot() {
@@ -1928,9 +3060,12 @@ export function clearWaveform() {
   cursorSeq2 = null;
   cursorPinnedExplicit = false;
   legendBuiltMask = '';
+  lastDomMs = 0;
+  domDirty = true;
+  if (domFlushTimer) { clearTimeout(domFlushTimer); domFlushTimer = 0; }
   observedListenChannelId = effectiveChannelId();
   resetAllParsers();
-  scheduleDraw();
+  scheduleDraw(true);
 }
 
 export function exportWaveformCsv() {
@@ -2247,7 +3382,7 @@ export function initWaveform() {
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
       window.addEventListener('mousemove', handleDragMove);
       window.addEventListener('mouseup', endDrag);
-      window.addEventListener('resize', scheduleDraw);
+      window.addEventListener('resize', () => { refreshCanvasSize(); scheduleDraw(true); });
     }
 
     canvas.addEventListener('mousemove', (e) => {
@@ -2285,18 +3420,28 @@ export function initWaveform() {
     });
 
     if (typeof ResizeObserver === 'function') {
-      new ResizeObserver(() => scheduleDraw()).observe(canvas);
+      new ResizeObserver((entries) => {
+        const cr = entries && entries[0] && entries[0].contentRect;
+        if (cr && cr.width > 0 && cr.height > 0) {
+          cachedCanvasW = cr.width;
+          cachedCanvasH = cr.height;
+        }
+        if (isWaveformVisible()) scheduleDraw(true);
+      }).observe(canvas);
     }
   }
 
   on('data', (ev) => {
     if (!ev || ev.direction !== 'rx' || typeof ev.data !== 'string' || ev.channelId !== effectiveChannelId()) return;
     let bytes;
-    try { bytes = b64ToBytes(ev.data); }
+    try { bytes = eventBytes(ev); }
     catch { discardSource(ev.channelId, ev); return; }
     let tsMs = Date.now();
     if (typeof ev.timestampUs === 'string' && /^\d{1,20}$/.test(ev.timestampUs)) {
-      const value = Number(BigInt(ev.timestampUs) / 1000n);
+      const fastNum = ev.timestampUs.length <= 16 ? Number(ev.timestampUs) : NaN;
+      const value = fastNum <= 9007199254740991
+        ? Math.floor(fastNum / 1000)
+        : Number(BigInt(ev.timestampUs) / 1000n);
       if (value <= 8640000000000000) tsMs = value;
     }
     ingestWaveformBytes(ev.channelId, bytes, tsMs, ev);
@@ -2342,10 +3487,23 @@ export function initWaveform() {
     renderToolbar();
   });
   on('multiSendSlots', renderToolbar);
-  on('viewChanged', (v) => { if (v === 'waveform') renderToolbar(); });
-  on('themeChanged', scheduleDraw);
+  on('viewChanged', (v) => {
+    if (v === 'waveform') {
+      lastDrawMs = 0; // draw immediately on next VSync without forced sync layout inside click
+      scheduleDraw(true);
+    } else {
+      if (rafId && typeof cancelAnimationFrame === 'function') { cancelAnimationFrame(rafId); rafId = 0; }
+      if (liveDrawTimer) { clearTimeout(liveDrawTimer); liveDrawTimer = 0; }
+      if (domFlushTimer) { clearTimeout(domFlushTimer); domFlushTimer = 0; }
+    }
+  });
+  on('themeChanged', () => {
+    cachedPalette = null;
+    if (glLayer) glLayer.lastBgKey = '';
+    if (isWaveformVisible()) scheduleDraw(true);
+  });
   on('sync', (next) => { if (next !== 'ready') resetAllParsers(true); renderToolbar(); });
-  document.addEventListener('visibilitychange', () => { if (!document.hidden && isWaveformVisible()) scheduleDraw(); });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && isWaveformVisible()) { refreshCanvasSize(); scheduleDraw(true); } });
 
   renderToolbar();
 }
