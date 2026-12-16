@@ -869,7 +869,7 @@ export class WaveformRing {
     for (let c = 0; c < this._maxActiveCh; c++) if (this.active[c]) list.push(c);
     return list;
   }
-  toCsv(nameFn = null, valueFn = null) {
+  toCsv(nameFn = null, valueFn = null, timeFn = null) {
     const active = this.activeChannels();
     if (!active.length || this.count === 0) return '';
     const esc = (s) => (/[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s);
@@ -878,7 +878,9 @@ export class WaveformRing {
     const startSeq = this.oldestSeq();
     for (let i = 0; i < this.count; i++) {
       const r = this.ringIndex(i);
-      const row = [String(startSeq + i), String(Math.round(this.timestamps[r]))];
+      const seq = startSeq + i;
+      const tsCell = timeFn ? timeFn(seq, this.timestamps[r]) : String(Math.round(this.timestamps[r]));
+      const row = [String(seq), tsCell];
       for (const c of active) {
         const raw = this.series[c][r];
         const v = valueFn ? valueFn(c, raw) : raw;
@@ -925,6 +927,9 @@ let rangeError = '';
 let paused = false;
 let decimals = 4; // 与 VOFA+ 一致，支持 0–6 位全局小数精度
 let xMode = 'time'; // 'time' | 'index'
+let timeBaseMode = 'timestamp'; // 'timestamp' | 'fixed' | 'estimated'
+let fixedSampleRateHz = 20000;
+let sampleRateError = false;
 let cursorMode = 'hover'; // 'hover' | 'dual'
 let cursorSeq1 = null;
 let cursorSeq2 = null;
@@ -1180,20 +1185,92 @@ function fmtCompact(v) {
   return Number(v.toFixed(Math.min(3, decimals))).toString();
 }
 
+function getEffectiveSampleRateHz() {
+  if (timeBaseMode === 'fixed') {
+    return Number.isFinite(fixedSampleRateHz) && fixedSampleRateHz > 0 ? fixedSampleRateHz : NaN;
+  }
+  if (timeBaseMode === 'estimated') {
+    if (ring.count > 1) {
+      const firstTs = ring.timestamps[ring.ringIndex(0)];
+      const lastTs = ring.timestamps[ring.ringIndex(ring.count - 1)];
+      const totalSpanMs = lastTs - firstTs;
+      if (Number.isFinite(totalSpanMs) && totalSpanMs > 0) {
+        return ((ring.count - 1) * 1000) / totalSpanMs;
+      }
+    }
+    return NaN;
+  }
+  return NaN;
+}
+
+function isUniformTimeBase(rateHz = getEffectiveSampleRateHz()) {
+  return timeBaseMode !== 'timestamp' && Number.isFinite(rateHz) && rateHz > 0;
+}
+
+function csvTimeFormatter() {
+  const rateHz = getEffectiveSampleRateHz();
+  if (!isUniformTimeBase(rateHz)) return null;
+  return (seq) => ((seq * 1000) / rateHz).toFixed(4);
+}
+
+function fmtFreq(freqHz) {
+  if (!Number.isFinite(freqHz) || freqHz <= 0) return '—';
+  if (freqHz >= 1e6) {
+    const mhz = freqHz / 1e6;
+    return `${mhz >= 100 ? mhz.toFixed(1) : mhz.toFixed(2)} MHz`;
+  }
+  if (freqHz >= 1000) {
+    const khz = freqHz / 1000;
+    return `${khz >= 100 ? khz.toFixed(1) : khz.toFixed(2)} kHz`;
+  }
+  return `${freqHz >= 100 ? freqHz.toFixed(1) : freqHz.toFixed(2)} Hz`;
+}
+
 function fmtDeltaTime(dtMs) {
   if (!Number.isFinite(dtMs)) return '—';
   const abs = Math.abs(dtMs);
+  if (abs === 0) return '0.00 ms';
   if (abs >= 1000) return `${(dtMs / 1000).toFixed(3)} s`;
-  if (abs >= 10) return `${dtMs.toFixed(1)} ms`;
-  return `${dtMs.toFixed(2)} ms`;
+  if (abs >= 100) return `${dtMs.toFixed(1)} ms`;
+  if (abs >= 10) return `${dtMs.toFixed(2)} ms`;
+  if (abs >= 1) return `${dtMs.toFixed(3)} ms`;
+  if (abs >= 0.001) {
+    const us = dtMs * 1000;
+    return `${Math.abs(us) >= 100 ? us.toFixed(1) : us.toFixed(2)} µs`;
+  }
+  return `${(dtMs * 1e6).toFixed(1)} ns`;
+}
+
+function fmtCursorDeltaTime(dtMs) {
+  if (!Number.isFinite(dtMs)) return '—';
+  const abs = Math.abs(dtMs);
+  if (abs === 0) return '0.00 ms';
+  if (abs >= 1000) return `${(dtMs / 1000).toFixed(3)} s`;
+  if (abs >= 100) return `${dtMs.toFixed(1)} ms`;
+  if (abs >= 10) return `${dtMs.toFixed(2)} ms`;
+  if (abs >= 1) return `${dtMs.toFixed(3)} ms`;
+  if (abs >= 0.001) {
+    const us = dtMs * 1000;
+    const usTxt = Math.abs(us - Math.round(us)) < 0.05
+      ? String(Math.round(us))
+      : (Math.abs(us) >= 100 ? us.toFixed(1) : us.toFixed(2));
+    return `${dtMs.toFixed(3)} ms (${usTxt} µs)`;
+  }
+  return `${(dtMs * 1e6).toFixed(1)} ns`;
 }
 
 function fmtAxisTime(relMs, spanMs) {
   if (!Number.isFinite(relMs)) return '—';
-  const abs = Math.abs(relMs);
-  if (spanMs >= 10000 || abs >= 10000) return `${(relMs / 1000).toFixed(2)}s`;
-  if (spanMs < 50) return `${relMs.toFixed(1)}ms`;
-  return `${Math.round(relMs)}ms`;
+  const clean = Object.is(relMs, -0) || Math.abs(relMs) < 1e-9 ? 0 : relMs;
+  const abs = Math.abs(clean);
+  if (spanMs >= 10000) return `${(clean / 1000).toFixed(2)}s`;
+  if (spanMs >= 1000) return `${(clean / 1000).toFixed(3)}s`;
+  if (spanMs >= 50) return `${Math.round(clean)}ms`;
+  if (spanMs >= 5) return `${clean.toFixed(1)}ms`;
+  if (spanMs >= 1) return `${clean.toFixed(2)}ms`;
+  if (spanMs >= 0.1) return abs < 10 ? `${(clean * 1000).toFixed(0)}µs` : `${clean.toFixed(3)}ms`;
+  if (spanMs >= 0.005) return abs < 10 ? `${(clean * 1000).toFixed(1)}µs` : `${clean.toFixed(4)}ms`;
+  return abs < 10 ? `${(clean * 1000).toFixed(2)}µs` : `${clean.toFixed(5)}ms`;
 }
 
 function refreshCanvasSize() {
@@ -1375,15 +1452,27 @@ export function computeWaveformMetrics(start, end, yMin, yMax, xTicks = 8, yTick
   let latestTs = NaN;
   let startTs = NaN;
   if (ring.count > 0 && count > 0) {
-    latestTs = ring.timestamps[ring.ringIndex(ring.count - 1)];
-    startTs = ring.timestamps[ring.ringIndex(start)];
-    const endTs = ring.timestamps[ring.ringIndex(end - 1)];
-    if (Number.isFinite(startTs) && Number.isFinite(endTs) && endTs > startTs) {
-      spanMs = endTs - startTs;
+    const rateHz = getEffectiveSampleRateHz();
+    if (isUniformTimeBase(rateHz)) {
       const win = Math.max(20, Math.min(ring.capacity, Math.round(windowPoints)));
-      const fullWinMs = count > 1 ? (spanMs / (count - 1)) * (win - 1) : spanMs;
+      const fullSpanPts = Math.max(1, win - 1);
+      const fullWinMs = (fullSpanPts * 1000) / rateHz;
+      spanMs = count > 1 ? ((count - 1) * 1000) / rateHz : fullWinMs;
       xDivMs = xTicks > 0 ? fullWinMs / xTicks : NaN;
-      sampleRateHz = ((count - 1) * 1000) / spanMs;
+      sampleRateHz = rateHz;
+      latestTs = ((ring.totalSamples - 1) * 1000) / rateHz;
+      startTs = ((ring.oldestSeq() + start) * 1000) / rateHz;
+    } else {
+      latestTs = ring.timestamps[ring.ringIndex(ring.count - 1)];
+      startTs = ring.timestamps[ring.ringIndex(start)];
+      const endTs = ring.timestamps[ring.ringIndex(end - 1)];
+      if (Number.isFinite(startTs) && Number.isFinite(endTs) && endTs > startTs) {
+        spanMs = endTs - startTs;
+        const win = Math.max(20, Math.min(ring.capacity, Math.round(windowPoints)));
+        const fullWinMs = count > 1 ? (spanMs / (count - 1)) * (win - 1) : spanMs;
+        xDivMs = xTicks > 0 ? fullWinMs / xTicks : NaN;
+        sampleRateHz = ((count - 1) * 1000) / spanMs;
+      }
     }
   }
   return { yDiv, spanMs, xDivMs, sampleRateHz, startTs, latestTs };
@@ -1492,11 +1581,23 @@ function getCursorStats() {
   if (idx1 < 0 || idx2 < 0) return null;
   const r1 = ring.ringIndex(idx1);
   const r2 = ring.ringIndex(idx2);
-  const ts1 = ring.timestamps[r1];
-  const ts2 = ring.timestamps[r2];
-  const dtMs = Number.isFinite(ts1) && Number.isFinite(ts2) ? ts2 - ts1 : NaN;
-  const freqHz = Number.isFinite(dtMs) && Math.abs(dtMs) > 0.001 ? 1000 / Math.abs(dtMs) : NaN;
   const dSeq = cursorSeq2 - cursorSeq1;
+  const rateHz = getEffectiveSampleRateHz();
+  let ts1;
+  let ts2;
+  let dtMs;
+  let freqHz;
+  if (isUniformTimeBase(rateHz)) {
+    ts1 = (cursorSeq1 * 1000) / rateHz;
+    ts2 = (cursorSeq2 * 1000) / rateHz;
+    dtMs = (dSeq * 1000) / rateHz;
+    freqHz = dSeq !== 0 ? rateHz / Math.abs(dSeq) : NaN;
+  } else {
+    ts1 = ring.timestamps[r1];
+    ts2 = ring.timestamps[r2];
+    dtMs = Number.isFinite(ts1) && Number.isFinite(ts2) ? ts2 - ts1 : NaN;
+    freqHz = Number.isFinite(dtMs) && Math.abs(dtMs) > 1e-9 ? 1000 / Math.abs(dtMs) : NaN;
+  }
   return { seq1: cursorSeq1, seq2: cursorSeq2, idx1, idx2, r1, r2, ts1, ts2, dtMs, freqHz, dSeq };
 }
 
@@ -2029,7 +2130,10 @@ function drawOverlayLayer(oCtx, activeChs, start, visibleCount, xStep, baseSeq, 
     const snapX = padL + k * xStep;
     const rIdx = ring.ringIndex(start + k);
     const seqNo = baseSeq + k;
-    const tsUs = String(Math.round(ring.timestamps[rIdx]) * 1000);
+    const rateHz = getEffectiveSampleRateHz();
+    const hoverTimeTxt = isUniformTimeBase(rateHz)
+      ? fmtAxisTime(((seqNo - (ring.totalSamples - 1)) * 1000) / rateHz, (Math.max(1, visibleCount - 1) * 1000) / rateHz)
+      : fmtTime(String(Math.round(ring.timestamps[rIdx]) * 1000));
 
     oCtx.save();
     oCtx.setLineDash([4, 4]);
@@ -2062,7 +2166,7 @@ function drawOverlayLayer(oCtx, activeChs, start, visibleCount, xStep, baseSeq, 
     }
 
     if (!dragging || dragging.kind === 'none') {
-      const rows = [`#${seqNo}  ${fmtTime(tsUs)}`];
+      const rows = [`#${seqNo}  ${hoverTimeTxt}`];
       for (const c of activeChs) {
         if (!ring.visible[c]) continue;
         const v = transformValue(c, ring.series[c][rIdx]);
@@ -2156,8 +2260,11 @@ function drawCanvas() {
   const metrics = computeWaveformMetrics(start, end, yMin, yMax, xTicks, yTicks);
   const visibleCount = end - start;
   const xStep = plotW / span;
+  const rateHz = getEffectiveSampleRateHz();
+  const useUniformRate = isUniformTimeBase(rateHz);
   const useTimeAxis = xMode === 'time' && Number.isFinite(metrics.spanMs) && metrics.spanMs > 0 && visibleCount > 1;
   const baseSeq = ring.oldestSeq() + start;
+  const newestSeq = ring.totalSamples - 1;
   const isEmpty = ring.count === 0 || !activeChs.length;
 
   const yLabels = new Array(yTicks + 1);
@@ -2165,7 +2272,7 @@ function drawCanvas() {
     yLabels[i] = fmtCompact(interpolateWaveformRange(yMin, yMax, 1 - i / yTicks));
   }
   const nowFrameMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
-  const xModeSig = `${xMode}|${span}|${panOffset}|${paused ? 1 : 0}|${isEmpty ? 1 : 0}`;
+  const xModeSig = `${xMode}|${timeBaseMode}|${useUniformRate ? rateHz.toFixed(3) : ''}|${span}|${panOffset}|${paused ? 1 : 0}|${isEmpty ? 1 : 0}|${visibleCount < windowPoints ? visibleCount : ''}`;
   const reuseXLabels = useWebGL && !paused && panOffset === 0 && cachedXLabels
     && cachedXLabelsMode === xModeSig && (nowFrameMs - lastXAxisMs < XAXIS_THROTTLE_MS);
   let xLabels;
@@ -2173,13 +2280,20 @@ function drawCanvas() {
     xLabels = cachedXLabels;
   } else {
     xLabels = new Array(xTicks + 1);
+    const axisSpanMs = useUniformRate ? (span * 1000) / rateHz : metrics.spanMs;
     for (let i = 0; i <= xTicks; i++) {
       const ratio = i / xTicks;
       if (useTimeAxis) {
-        const k = Math.min(visibleCount - 1, Math.max(0, Math.round(ratio * span)));
-        const t = ring.timestamps[ring.ringIndex(start + k)];
-        const relMs = Number.isFinite(t) && Number.isFinite(metrics.latestTs) ? t - metrics.latestTs : 0;
-        xLabels[i] = fmtAxisTime(relMs, metrics.spanMs);
+        if (useUniformRate) {
+          const exactSeq = baseSeq + ratio * span;
+          const relMs = ((exactSeq - newestSeq) * 1000) / rateHz;
+          xLabels[i] = fmtAxisTime(relMs, axisSpanMs);
+        } else {
+          const k = Math.min(visibleCount - 1, Math.max(0, Math.round(ratio * span)));
+          const t = ring.timestamps[ring.ringIndex(start + k)];
+          const relMs = Number.isFinite(t) && Number.isFinite(metrics.latestTs) ? t - metrics.latestTs : 0;
+          xLabels[i] = fmtAxisTime(relMs, metrics.spanMs);
+        }
       } else {
         xLabels[i] = `#${Math.max(0, Math.round(baseSeq + ratio * span))}`;
       }
@@ -2401,7 +2515,7 @@ function renderTimeline() {
     if (Number.isFinite(metrics.xDivMs)) parts.push(`${fmtDeltaTime(metrics.xDivMs)}/格`);
     if (Number.isFinite(metrics.yDiv)) parts.push(`Y ${fmtCompact(metrics.yDiv)}/格`);
     if (Number.isFinite(metrics.sampleRateHz) && metrics.sampleRateHz > 0) {
-      parts.push(`~${metrics.sampleRateHz >= 100 ? Math.round(metrics.sampleRateHz) : metrics.sampleRateHz.toFixed(1)} Hz`);
+      parts.push(`${timeBaseMode === 'fixed' ? '' : '~'}${fmtFreq(metrics.sampleRateHz)}`);
     }
     const t = parts.join(' · ') || '—';
     if (divNode.textContent !== t) divNode.textContent = t;
@@ -2459,10 +2573,8 @@ function renderCursorReadout() {
     summary.textContent = '等待数据以放置 V1 / V2 测量竖线…';
     return;
   }
-  const dtTxt = Number.isFinite(stats.dtMs) ? fmtDeltaTime(stats.dtMs) : '—';
-  const freqTxt = Number.isFinite(stats.freqHz)
-    ? `${stats.freqHz >= 100 ? stats.freqHz.toFixed(1) : stats.freqHz.toFixed(2)} Hz`
-    : '—';
+  const dtTxt = Number.isFinite(stats.dtMs) ? fmtCursorDeltaTime(stats.dtMs) : '—';
+  const freqTxt = fmtFreq(stats.freqHz);
   const text = `V1:#${stats.seq1}  V2:#${stats.seq2}  |  ΔN=${stats.dSeq}  Δt=${dtTxt}  f=${freqTxt}`;
   if (summary.textContent !== text) summary.textContent = text;
 }
@@ -2738,6 +2850,14 @@ function updateToolbarDom() {
   if ($('wf-proto')) $('wf-proto').value = protocol;
   if ($('wf-capacity')) $('wf-capacity').value = String(ring.capacity);
   if ($('wf-xmode')) $('wf-xmode').value = xMode;
+  if ($('wf-timebase')) $('wf-timebase').value = timeBaseMode;
+  if ($('wf-fs-wrap')) $('wf-fs-wrap').hidden = timeBaseMode !== 'fixed';
+  if ($('wf-fs')) {
+    if (document.activeElement !== $('wf-fs') && !sampleRateError) {
+      $('wf-fs').value = String(fixedSampleRateHz);
+    }
+    markField($('wf-fs'), sampleRateError && timeBaseMode === 'fixed');
+  }
   syncWindowSelect();
   if ($('wf-decimals')) $('wf-decimals').textContent = String(decimals);
   const cursorBtn = $('wf-cursor-btn');
@@ -2908,6 +3028,7 @@ export function getWaveformSnapshot() {
   return {
     protocol, paused, windowPoints, panOffset, autoScale,
     capacity: ring.capacity, decimals, xMode, cursorMode, tuneExpanded,
+    timeBaseMode, fixedSampleRateHz, effectiveSampleRateHz: getEffectiveSampleRateHz(),
     cursors: cStats ? { seq1: cStats.seq1, seq2: cStats.seq2, dSeq: cStats.dSeq, dtMs: cStats.dtMs, freqHz: cStats.freqHz } : null,
     listenChannelId, effectiveChannelId: effectiveChannelId(), streamCount: parsers.size, resyncCount: resyncSources.size,
     customError: customValidation.error, rangeError, canvasError, yMinLock, yMaxLock,
@@ -2922,7 +3043,7 @@ export function getWaveformSnapshot() {
         min: b.lo, max: b.hi,
       };
     }),
-    csv: ring.toCsv(channelDisplayName, transformValue),
+    csv: ring.toCsv(channelDisplayName, transformValue, csvTimeFormatter()),
   };
 }
 
@@ -2966,6 +3087,35 @@ export function setWaveformDecimals(nextDec) {
 export function setWaveformXMode(nextMode) {
   if (nextMode !== 'time' && nextMode !== 'index') return false;
   xMode = nextMode;
+  cachedXLabels = null;
+  renderToolbar();
+  return true;
+}
+
+export function setWaveformTimeBase(nextMode, sampleRateHz = null) {
+  if (nextMode !== 'timestamp' && nextMode !== 'fixed' && nextMode !== 'estimated') return false;
+  if (sampleRateHz !== null) {
+    const fs = Number(sampleRateHz);
+    if (!Number.isFinite(fs) || fs <= 0 || fs > 1e9) return false;
+    fixedSampleRateHz = fs;
+  }
+  sampleRateError = false;
+  timeBaseMode = nextMode;
+  cachedXLabels = null;
+  renderToolbar();
+  return true;
+}
+
+export function setWaveformSampleRate(hz) {
+  const fs = Number(hz);
+  if (!Number.isFinite(fs) || fs <= 0 || fs > 1e9) {
+    sampleRateError = true;
+    renderToolbar();
+    return false;
+  }
+  fixedSampleRateHz = fs;
+  sampleRateError = false;
+  cachedXLabels = null;
   renderToolbar();
   return true;
 }
@@ -2985,6 +3135,107 @@ export function setWaveformCursors(seq1, seq2) {
   cursorPinnedExplicit = true;
   scheduleDraw();
   return true;
+}
+
+export function measureWaveformRiseTime(channelIndex = null) {
+  if (ring.count < 2) {
+    toast('数据点不足，无法测量 10%→90% 上升时间');
+    return { ok: false, reason: '数据点不足' };
+  }
+  const { start, end } = visibleSlice();
+  const count = end - start;
+  if (count < 2) {
+    toast('当前窗口点数不足');
+    return { ok: false, reason: '窗口点数不足' };
+  }
+  const active = ring.activeChannels();
+  const candidates = Number.isInteger(channelIndex)
+    ? (active.includes(channelIndex) ? [channelIndex] : [])
+    : active.filter((c) => ring.visible[c]);
+  if (!candidates.length) {
+    toast('没有可见通道可测量');
+    return { ok: false, reason: '无可见通道' };
+  }
+
+  let best = null;
+  const edgeSamples = Math.max(1, Math.min(8, Math.floor(count * 0.1)));
+  for (const ch of candidates) {
+    const vals = new Float64Array(count);
+    let yMin = Infinity;
+    let yMax = -Infinity;
+    for (let k = 0; k < count; k++) {
+      const v = transformValue(ch, ring.series[ch][ring.ringIndex(start + k)]);
+      vals[k] = v;
+      if (Number.isFinite(v)) {
+        if (v < yMin) yMin = v;
+        if (v > yMax) yMax = v;
+      }
+    }
+    const fullRange = yMax - yMin;
+    if (!Number.isFinite(fullRange) || fullRange <= 1e-12) continue;
+
+    let headSum = 0; let headN = 0;
+    for (let k = 0; k < edgeSamples; k++) if (Number.isFinite(vals[k])) { headSum += vals[k]; headN++; }
+    let tailSum = 0; let tailN = 0;
+    for (let k = count - edgeSamples; k < count; k++) if (Number.isFinite(vals[k])) { tailSum += vals[k]; tailN++; }
+    if (!headN || !tailN) continue;
+    const y0 = headSum / headN;
+    const y1 = tailSum / tailN;
+    const delta = y1 - y0;
+    if (Math.abs(delta) < fullRange * 0.2) continue;
+
+    const rising = delta > 0;
+    const lvl10 = y0 + delta * 0.1;
+    const lvl90 = y0 + delta * 0.9;
+    const crossed10 = (v) => (rising ? v >= lvl10 : v <= lvl10);
+    const crossed90 = (v) => (rising ? v >= lvl90 : v <= lvl90);
+
+    let k90 = -1;
+    for (let k = 0; k < count; k++) {
+      if (Number.isFinite(vals[k]) && crossed90(vals[k])) { k90 = k; break; }
+    }
+    if (k90 <= 0) continue;
+    let k10 = 0;
+    for (let k = k90; k >= 0; k--) {
+      if (Number.isFinite(vals[k]) && !crossed10(vals[k])) { k10 = Math.min(k90, k + 1); break; }
+    }
+    const dN = k90 - k10;
+    if (dN <= 0) continue;
+    const dy = vals[k90] - vals[k10];
+    const score = (dN >= 2 ? 1e6 : 0) + Math.abs(delta) / fullRange * 100 + Math.min(dN, 50);
+    if (!best || score > best.score) {
+      best = { ch, k10, k90, dN, dy, rising, score };
+    }
+  }
+
+  if (!best) {
+    toast('当前窗口未检测到明显的 10%→90% 阶跃沿');
+    return { ok: false, reason: '未检测到阶跃沿' };
+  }
+
+  const oldest = ring.oldestSeq();
+  cursorMode = 'dual';
+  cursorSeq1 = oldest + start + best.k10;
+  cursorSeq2 = oldest + start + best.k90;
+  cursorRatio1 = count > 1 ? best.k10 / (count - 1) : 0.3;
+  cursorRatio2 = count > 1 ? best.k90 / (count - 1) : 0.7;
+  cursorPinnedExplicit = true;
+  renderToolbar();
+  const stats = getCursorStats();
+  const edgeLabel = best.rising ? '上升沿' : '下降沿';
+  const dtTxt = stats && Number.isFinite(stats.dtMs) ? fmtCursorDeltaTime(stats.dtMs) : '—';
+  toast(`已定位 ${channelDisplayName(best.ch)} 10%→90% ${edgeLabel}：ΔN=${best.dN}，Δt=${dtTxt}，ΔY=${fmtVal(best.dy)}`);
+  return {
+    ok: true,
+    channelIndex: best.ch,
+    rising: best.rising,
+    seq1: cursorSeq1,
+    seq2: cursorSeq2,
+    dSeq: best.dN,
+    dtMs: stats ? stats.dtMs : NaN,
+    freqHz: stats ? stats.freqHz : NaN,
+    dy: best.dy,
+  };
 }
 
 export function setWaveformChannelPref(channelIndex, patch = {}) {
@@ -3069,7 +3320,7 @@ export function clearWaveform() {
 }
 
 export function exportWaveformCsv() {
-  const csv = ring.toCsv(channelDisplayName, transformValue);
+  const csv = ring.toCsv(channelDisplayName, transformValue, csvTimeFormatter());
   if (!csv) {
     toast('当前没有可导出的波形数据');
     return '';
@@ -3236,6 +3487,18 @@ export function initWaveform() {
   $('wf-proto')?.addEventListener('change', (e) => setWaveformProtocol(e.target.value));
   $('wf-capacity')?.addEventListener('change', (e) => setWaveformCapacity(e.target.value));
   $('wf-xmode')?.addEventListener('change', (e) => setWaveformXMode(e.target.value));
+  $('wf-timebase')?.addEventListener('change', (e) => setWaveformTimeBase(e.target.value));
+  const applySampleRateInput = (e) => {
+    const raw = String(e.target?.value ?? '').trim();
+    if (!raw) {
+      sampleRateError = true;
+      renderToolbar();
+      return;
+    }
+    setWaveformSampleRate(raw);
+  };
+  $('wf-fs')?.addEventListener('input', applySampleRateInput);
+  $('wf-fs')?.addEventListener('change', applySampleRateInput);
   $('wf-window')?.addEventListener('change', (e) => {
     const v = configNumber(e.target.value);
     if (!Number.isInteger(v) || v < 20 || v > ring.capacity) {
@@ -3263,6 +3526,7 @@ export function initWaveform() {
   $('wf-ymax')?.addEventListener('input', applyRange);
   $('wf-auto-btn')?.addEventListener('click', () => setWaveformAutoFit());
   $('wf-cursor-btn')?.addEventListener('click', () => setWaveformCursorMode(cursorMode === 'dual' ? 'hover' : 'dual'));
+  $('wf-cursor-rise')?.addEventListener('click', () => measureWaveformRiseTime());
   $('wf-cursor-center')?.addEventListener('click', recenterDualCursors);
   $('wf-cursor-close')?.addEventListener('click', () => setWaveformCursorMode('hover'));
   $('wf-dec-minus')?.addEventListener('click', () => setWaveformDecimals(Math.max(0, decimals - 1)));

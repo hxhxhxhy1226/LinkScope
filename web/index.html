@@ -691,6 +691,12 @@
           <option value="time" selected>时间 ms</option>
           <option value="index">序号 #</option>
         </select></label>
+        <label class="fld-inline">时基 <select id="wf-timebase" class="compact-sel" aria-label="时间基准模式" title="切换使用 PC 接收时间戳、固定采样率 Fs 或按缓冲区总跨度估算采样率">
+          <option value="timestamp" selected>接收时间戳</option>
+          <option value="fixed">固定采样率</option>
+          <option value="estimated">估算采样率</option>
+        </select></label>
+        <label id="wf-fs-wrap" class="fld-inline wf-fs-wrap" hidden>Fs <input id="wf-fs" type="number" min="0.001" step="any" value="20000" placeholder="20000" class="wf-fs-input mono" aria-label="固定采样率 (Hz)"><span>Hz</span></label>
         <label class="fld-inline"><input id="wf-autoscale" type="checkbox" checked>Y轴自动</label>
         <div id="wf-yrange" class="wf-yrange" hidden>
           <input id="wf-ymin" type="number" step="any" value="-10" class="short-number mono" aria-label="Y轴下限">
@@ -730,6 +736,7 @@
             <span class="wf-cursor-badge v2">V2</span>
             <span id="wf-cursor-summary" class="wf-cursor-summary mono">等待数据以放置 V1 / V2 测量竖线…</span>
             <span class="spacer"></span>
+            <button type="button" id="wf-cursor-rise" class="small btn-plain" title="自动在当前可见窗口内定位 10%→90% 上升/下降沿并放置 V1 / V2 标尺">10%→90%</button>
             <button type="button" id="wf-cursor-center" class="small btn-plain">归中标尺</button>
             <button type="button" id="wf-cursor-close" class="small btn-plain">关闭游标</button>
           </div>

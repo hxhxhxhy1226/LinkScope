@@ -700,3 +700,109 @@ await test('Zero-alloc feedRing matches feed() across arbitrary chunk boundaries
     }
   }
 });
+
+await test('Fixed & estimated sample-rate timebase: uniform sub-ms X-axis, kHz/µs dual cursors and 10%->90% rise time', async () => {
+  setupChannel();
+  get('view-waveform').hidden = false;
+  wf.setWaveformProtocol('justfloat');
+  wf.setWaveformXMode('time');
+  wf.setWaveformTimeBase('timestamp');
+
+  // Simulate 20 kHz RTT JustFloat data arriving in 100-sample PC batches (5 ms per batch).
+  // Within each batch every sample shares the exact same PC millisecond timestamp!
+  const totalPts = 400;
+  for (let batch = 0; batch < 4; batch++) {
+    const chunks = [];
+    for (let j = 0; j < 100; j++) {
+      const idx = batch * 100 + j;
+      const ref = idx >= 365 ? 0.2 : 0.0;
+      // First-order step response starting at idx=365: crosses 10% at 366 and 90% at 376 (ΔN=10 -> 0.500 ms @ 20 kHz)
+      const k = idx - 365;
+      const resp = k <= 0 ? 0.0 : 0.2 * (1 - Math.exp(-k / 4.3));
+      chunks.push(makeJF([0, 0, ref, resp]));
+    }
+    wf.ingestWaveformBytes('a', concat(...chunks), 10000 + batch * 5);
+  }
+
+  // Zoom to 56 points inside the final batch (all 56 samples share timestamp 10015 ms)
+  get('wf-window').value = '56';
+  await get('wf-window').fire('change');
+  wf.setWaveformCursorMode('dual');
+  wf.setWaveformCursors(366, 376);
+  flushFrames();
+
+  // In raw timestamp mode, all 56 points have identical PC timestamp -> Δt=0.00 ms, f=—
+  assert.equal(wf.getWaveformSnapshot().cursors.dSeq, 10);
+  assert.equal(wf.getWaveformSnapshot().cursors.dtMs, 0);
+  assert.match(get('wf-cursor-summary').textContent, /ΔN=10\s+Δt=0\.00 ms\s+f=—/);
+
+  // Switch to fixed sample rate = 20000 Hz via toolbar DOM controls
+  get('wf-timebase').value = 'fixed';
+  await get('wf-timebase').fire('change');
+  flushFrames();
+  assert.equal(get('wf-fs-wrap').hidden, false);
+  get('wf-fs').value = '20000';
+  await get('wf-fs').fire('input');
+  numericCanvasCalls.length = 0;
+  flushFrames();
+
+  const fixedSnap = wf.getWaveformSnapshot();
+  assert.equal(fixedSnap.timeBaseMode, 'fixed');
+  assert.equal(fixedSnap.fixedSampleRateHz, 20000);
+  assert.equal(fixedSnap.effectiveSampleRateHz, 20000);
+  assert.equal(fixedSnap.cursors.dSeq, 10);
+  assert.ok(Math.abs(fixedSnap.cursors.dtMs - 0.5) < 1e-9);
+  assert.ok(Math.abs(fixedSnap.cursors.freqHz - 2000) < 1e-9);
+  assert.match(get('wf-cursor-summary').textContent, /ΔN=10\s+Δt=0\.500 ms \(500 µs\)\s+f=2\.00 kHz/);
+  assert.match(get('wf-div-stat').textContent, /343\.8 µs\/格/);
+  assert.match(get('wf-div-stat').textContent, /20\.00 kHz/);
+
+  // Verify all 9 X-axis tick labels rendered on the canvas are unique time labels (no duplicates!)
+  const xAxisTexts = numericCanvasCalls
+    .filter((c) => c[0] === 'fillText' && typeof c[1] === 'string' && /ms$|µs$|s$/.test(c[1]) && c[3] > 320)
+    .map((c) => c[1]);
+  assert.equal(xAxisTexts.length, 9);
+  assert.equal(new Set(xAxisTexts).size, 9, `expected 9 distinct X ticks, got: ${xAxisTexts.join(', ')}`);
+  assert.equal(xAxisTexts[0], '-2.75ms');
+  assert.equal(xAxisTexts[8], '0.00ms');
+
+  // Invalid Fs input marks field invalid and preserves last valid sample rate
+  get('wf-fs').value = '';
+  await get('wf-fs').fire('input');
+  flushFrames();
+  assert.equal(wf.getWaveformSnapshot().fixedSampleRateHz, 20000);
+  assert.equal(get('wf-fs').getAttribute('aria-invalid'), 'true');
+  get('wf-fs').value = '-100';
+  await get('wf-fs').fire('input');
+  flushFrames();
+  assert.equal(wf.getWaveformSnapshot().fixedSampleRateHz, 20000);
+  get('wf-fs').value = '20000';
+  await get('wf-fs').fire('input');
+  flushFrames();
+  assert.equal(get('wf-fs').getAttribute('aria-invalid'), 'false');
+
+  // Estimated sample rate mode computes Fs from full ring buffer (~26600 Hz over 399 pts / 15 ms)
+  wf.setWaveformTimeBase('estimated');
+  flushFrames();
+  const estSnap = wf.getWaveformSnapshot();
+  assert.equal(estSnap.timeBaseMode, 'estimated');
+  assert.equal(get('wf-fs-wrap').hidden, true);
+  assert.ok(estSnap.effectiveSampleRateHz > 20000 && estSnap.effectiveSampleRateHz < 30000);
+  assert.ok(estSnap.cursors.dtMs > 0.3 && estSnap.cursors.dtMs < 0.5);
+
+  // One-click 10%->90% rise time locks V1/V2 onto CH3's plant response (skipping flat CH0/CH1 and 1-sample ideal CH2)
+  wf.setWaveformTimeBase('fixed', 20000);
+  const rise = wf.measureWaveformRiseTime();
+  flushFrames();
+  assert.equal(rise.ok, true);
+  assert.equal(rise.channelIndex, 3);
+  assert.equal(rise.rising, true);
+  assert.equal(rise.dSeq, 9);
+  assert.ok(Math.abs(rise.dtMs - 0.45) < 1e-9);
+  assert.match(get('wf-cursor-summary').textContent, /ΔN=9\s+Δt=0\.450 ms \(450 µs\)/);
+
+  // Restore defaults for cleanliness
+  wf.setWaveformTimeBase('timestamp');
+  wf.setWaveformCursorMode('hover');
+  wf.setWaveformProtocol('firewater');
+});
