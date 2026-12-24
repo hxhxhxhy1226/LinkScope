@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   release:
-    name: Build, Verify & Publish Win64 Portable ZIP
+    name: Build, Verify & Publish Win64 Single-File & Portable Package
     runs-on: windows-latest
 
     steps:
@@ -22,7 +22,7 @@ jobs:
         shell: pwsh
         run: .\scripts\test.ps1 -Toolchain msvc -RequireNode
 
-      - name: Package portable ZIP and SHA-256 checksums
+      - name: Package single-file EXE, portable ZIP and SHA-256 checksums
         shell: pwsh
         run: .\scripts\package.ps1 -Toolchain msvc -SkipTests -OutDir dist\release
 
@@ -32,5 +32,6 @@ jobs:
         with:
           generate_release_notes: true
           files: |
+            dist/release/LinkScope-*-win64.exe
             dist/release/EmbeddedDebugTerminal-*-win64.zip
             dist/release/SHA256SUMS-*.txt

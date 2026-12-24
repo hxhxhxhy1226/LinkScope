@@ -595,10 +595,17 @@ void ApiServer::Impl::serveStatic(const Request& req, Response& res) {
   const std::string& name = req.path_params.at("file");
   const char* file = req.path == "/" + name ? web::findStaticFile(name) : nullptr;
   if (!file) return writeError(res, notFoundError());
-  std::optional<std::string> body = web::readStaticFile(opt.webRoot, file);
-  if (!body) return writeError(res, makeError(500, "internal_error", "无法读取页面文件"));
+  const bool allowGzip =
+      req.has_header("Accept-Encoding") && web::acceptsGzip(req.get_header_value("Accept-Encoding"));
+  std::optional<web::StaticContent> content =
+      web::readStaticResponse(opt.webRoot, file, allowGzip);
+  if (!content) return writeError(res, makeError(500, "internal_error", "无法读取页面文件"));
   res.status = 200;
-  res.set_content(std::move(*body), web::contentTypeFor(file));
+  if (content->gzipped) {
+    res.set_header("Content-Encoding", "gzip");
+    res.set_header("Vary", "Accept-Encoding");
+  }
+  res.set_content(std::move(content->body), web::contentTypeFor(file));
 }
 
 void ApiServer::Impl::addRoutes() {

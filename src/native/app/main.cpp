@@ -373,10 +373,25 @@ int run(HINSTANCE instance, HANDLE* mutex) {
     return 1;
   };
   if (!hal::initNetworking()) return fail(L"无法初始化网络组件（Winsock）。");
-  const std::wstring webRoot = web::defaultWebRoot();
-  if (webRoot.empty() ||
-      GetFileAttributesW((webRoot + L"\\index.html").c_str()) == INVALID_FILE_ATTRIBUTES)
-    return fail(L"找不到页面文件（web\\index.html），请重新安装或解压完整的程序目录。");
+  std::wstring webRoot;
+  {
+    std::wstring envRoot(32768, L'\0');
+    const DWORD n = GetEnvironmentVariableW(L"EDT_WEB_ROOT", envRoot.data(),
+                                            static_cast<DWORD>(envRoot.size()));
+    if (n > 0 && n < envRoot.size()) {
+      envRoot.resize(n);
+      webRoot = std::move(envRoot);
+    }
+  }
+  if (!webRoot.empty()) {
+    if (GetFileAttributesW((webRoot + L"\\index.html").c_str()) == INVALID_FILE_ATTRIBUTES)
+      return fail(L"环境变量 EDT_WEB_ROOT 指向的目录缺少 index.html。");
+  } else if (!web::hasEmbeddedAsset("index.html")) {
+    webRoot = web::defaultWebRoot();
+    if (webRoot.empty() ||
+        GetFileAttributesW((webRoot + L"\\index.html").c_str()) == INVALID_FILE_ATTRIBUTES)
+      return fail(L"找不到页面文件（web\\index.html），请重新下载完整程序。");
+  }
 
   engine::Options engineOptions;
   engineOptions.picker = std::make_shared<app::FileDialogPicker>();

@@ -22,9 +22,12 @@
 #include "core/clock.h"
 #include "core/crypto.h"
 #include "core/events.h"
+#include "core/gzip.h"
 #include "core/json.h"
 #include "core/operations.h"
 #include "core/strings.h"
+#include "webserver/embedded_assets.h"
+#include "webserver/static_files.h"
 #include "testing.h"
 
 using namespace edt;
@@ -1221,6 +1224,50 @@ EDT_TEST(clock_wall_is_utc_microseconds_since_1970) {
   const int64_t wall = edt::clock::wallUs();
   CHECK(wall - sys < 2 * 1000 * 1000 && sys - wall < 2 * 1000 * 1000);
   CHECK(wall > int64_t{1577836800} * 1000000);  // after 2020-01-01
+}
+
+// ------------------------------------------------------ gzip & embedded ----
+
+EDT_TEST(gzip_crc32_and_decompress_validation) {
+  const uint8_t checkVec[] = {'1', '2', '3', '4', '5', '6', '7', '8', '9'};
+  CHECK_EQ(edt::gzip::crc32(checkVec, sizeof(checkVec)), uint32_t{0xCBF43926u});
+
+  const uint8_t emptyGz[] = {0x1F, 0x8B, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03,
+                             0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+  const auto emptyOut = edt::gzip::decompress(emptyGz, sizeof(emptyGz));
+  CHECK(emptyOut.has_value() && emptyOut->empty());
+
+  uint8_t badMagic[sizeof(emptyGz)];
+  std::memcpy(badMagic, emptyGz, sizeof(emptyGz));
+  badMagic[0] = 0x00;
+  CHECK(!edt::gzip::decompress(badMagic, sizeof(badMagic)).has_value());
+
+  uint8_t badCrc[sizeof(emptyGz)];
+  std::memcpy(badCrc, emptyGz, sizeof(emptyGz));
+  badCrc[sizeof(badCrc) - 8] ^= 0x01;
+  CHECK(!edt::gzip::decompress(badCrc, sizeof(badCrc)).has_value());
+
+  CHECK(!edt::gzip::decompress(emptyGz, sizeof(emptyGz) - 1).has_value());
+
+  const auto* idx = edt::assets::findWebAsset("index.html");
+  CHECK(idx != nullptr && idx->gzData != nullptr && idx->gzSize > 0 && idx->rawSize > idx->gzSize);
+  const auto idxRaw = edt::gzip::decompress(idx->gzData, idx->gzSize, idx->rawSize);
+  CHECK(idxRaw.has_value() && idxRaw->size() == idx->rawSize);
+  CHECK_EQ(edt::gzip::crc32(idxRaw->data(), idxRaw->size()), idx->crc32);
+  CHECK(!edt::gzip::decompress(idx->gzData, idx->gzSize, idx->rawSize - 1).has_value());
+
+  const auto* zlg = edt::assets::embeddedZlgCanDll();
+  CHECK(zlg != nullptr && zlg->gzData != nullptr && zlg->rawSize > 0);
+  const auto zlgRaw = edt::gzip::decompress(zlg->gzData, zlg->gzSize, zlg->rawSize);
+  CHECK(zlgRaw.has_value() && zlgRaw->size() == zlg->rawSize);
+  CHECK_EQ(edt::gzip::crc32(zlgRaw->data(), zlgRaw->size()), zlg->crc32);
+  CHECK(zlgRaw->size() >= 2 && (*zlgRaw)[0] == 'M' && (*zlgRaw)[1] == 'Z');
+
+  CHECK(edt::web::acceptsGzip("gzip, deflate, br"));
+  CHECK(edt::web::acceptsGzip("br, GZIP;q=0.8"));
+  CHECK(!edt::web::acceptsGzip("deflate, br"));
+  CHECK(!edt::web::acceptsGzip("gzip;q=0, deflate"));
+  CHECK(!edt::web::acceptsGzip("gzip; q=0.000"));
 }
 
 EDT_TEST_MAIN()

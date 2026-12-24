@@ -46,6 +46,8 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $singleExe = Get-ChildItem -Path "dist\${{ matrix.toolchain }}" -Filter "LinkScope-*-win64.exe" | Select-Object -First 1
+          if (-not $singleExe) { throw "Missing standalone single-file EXE" }
           $zip = Get-ChildItem -Path "dist\${{ matrix.toolchain }}" -Filter "EmbeddedDebugTerminal-*-win64.zip" | Select-Object -First 1
           $stage = Join-Path $env:RUNNER_TEMP "LinkScope 干净环境测试-${{ matrix.toolchain }}"
           if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
@@ -53,15 +55,15 @@ jobs:
           $pkgDir = Get-ChildItem -Path $stage -Directory | Select-Object -First 1
           $exe = Join-Path $pkgDir.FullName "EmbeddedDebugTerminal.exe"
           if (-not (Test-Path $exe)) { throw "Missing EXE in extracted package" }
-          if (-not (Test-Path (Join-Path $pkgDir.FullName "web\index.html"))) { throw "Missing web/index.html" }
-          if (-not (Test-Path (Join-Path $pkgDir.FullName "drivers\zlgcan.dll"))) { throw "Missing drivers/zlgcan.dll" }
-          Write-Host "Extracted package verified at: $($pkgDir.FullName)"
+          if (-not (Test-Path (Join-Path $pkgDir.FullName "licenses\cpp-httplib-LICENSE.txt"))) { throw "Missing third-party license" }
+          Write-Host "Standalone EXE ($($singleExe.Length) B) and portable ZIP verified at: $($pkgDir.FullName)"
 
       - name: Upload portable package artifact
         uses: actions/upload-artifact@v4
         with:
           name: LinkScope-win64-${{ matrix.toolchain }}
           path: |
+            dist/${{ matrix.toolchain }}/LinkScope-*-win64.exe
             dist/${{ matrix.toolchain }}/EmbeddedDebugTerminal-*-win64.zip
             dist/${{ matrix.toolchain }}/SHA256SUMS-*.txt
           retention-days: 14

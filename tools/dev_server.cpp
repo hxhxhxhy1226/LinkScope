@@ -103,7 +103,13 @@ int wmain(int argc, wchar_t** argv) {
     }
   }
   if (webRoot.empty()) webRoot = envVar(L"EDT_WEB_ROOT");
-  if (webRoot.empty()) webRoot = web::defaultWebRoot();
+  if (webRoot.empty()) {
+    const std::wstring candidate = web::defaultWebRoot();
+    if (!candidate.empty() &&
+        GetFileAttributesW((candidate + L"\\index.html").c_str()) != INVALID_FILE_ATTRIBUTES) {
+      webRoot = candidate;
+    }
+  }
   if (!hal::initNetworking()) {
     std::fprintf(stderr, "无法初始化网络组件（Winsock）\n");
     return 1;
@@ -127,8 +133,8 @@ int wmain(int argc, wchar_t** argv) {
     return 1;
   }
   SetConsoleCtrlHandler(onConsoleCtrl, TRUE);
-  std::printf("开发服务器已启动: http://127.0.0.1:%d/  页面目录: %s\n", port,
-              str::narrow(webRoot).c_str());
+  std::printf("开发服务器已启动: http://127.0.0.1:%d/  页面来源: %s\n", port,
+              webRoot.empty() ? "<内置压缩资源>" : str::narrow(webRoot).c_str());
   if (!projectFile.empty()) std::printf("工程文件: %s\n", str::narrow(projectFile).c_str());
   std::printf("回车: 新的启动地址；q 回车或 Ctrl+C: 退出\n");
   printLaunchUrl(sessions, port);

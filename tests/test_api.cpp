@@ -29,6 +29,7 @@
 #include "core/clock.h"
 #include "core/engine.h"
 #include "core/events.h"
+#include "core/gzip.h"
 #include "core/json.h"
 #include "testing.h"
 #include "web_manifest.h"
@@ -1264,6 +1265,56 @@ EDT_TEST(http_jlink_device_catalog_search_and_validation) {
   CHECK(devices.is_array() && !devices.empty());
   CHECK_EQ(devices.at(0).at("name"), Json("STM32F103C8"));
   CHECK_EQ(devices.at(0).at("manufacturer"), Json("ST"));
+}
+
+EDT_TEST(http_embedded_static_assets_serve_raw_and_gzip_identically) {
+  Setup setup;
+  setup.root.clear();  // standalone single-file mode: no external web/ directory
+  Server s(setup);
+  const std::wstring diskRoot = webRoot();
+
+  for (const char* const* f = web::kStaticFiles; *f; ++f) {
+    const std::string expected = readDisk(diskRoot, *f);
+    CHECK(!expected.empty());
+
+    // Without Accept-Encoding: gzip -> server inflates on the fly to exact raw bytes
+    const Resp rawResp = s.request("GET", "/" + std::string(*f), {}, false, false);
+    CHECK_EQ(rawResp.status, 200);
+    CHECK_EQ(rawResp.header("content-type"), expectedType(*f));
+    CHECK(rawResp.header("content-encoding").empty());
+    CHECK_EQ(rawResp.body, expected);
+    checkSecurityHeaders(rawResp);
+
+    // With Accept-Encoding: gzip -> zero-copy pre-compressed payload that inflates identically
+    const Resp gzResp = s.request("GET", "/" + std::string(*f), {}, false, false,
+                                  {"Accept-Encoding: br, gzip, deflate"});
+    CHECK_EQ(gzResp.status, 200);
+    CHECK_EQ(gzResp.header("content-type"), expectedType(*f));
+    CHECK_EQ(gzResp.header("content-encoding"), std::string("gzip"));
+    CHECK_EQ(gzResp.header("vary"), std::string("Accept-Encoding"));
+    const auto inflated = edt::gzip::decompressToString(
+        reinterpret_cast<const uint8_t*>(gzResp.body.data()), gzResp.body.size());
+    CHECK(inflated.has_value());
+    CHECK_EQ(*inflated, expected);
+    checkSecurityHeaders(gzResp);
+  }
+
+  // Root "/" serves index.html; gzip;q=0 refuses compression; HEAD works cleanly.
+  const Resp rootResp = s.request("GET", "/", {}, false, false);
+  CHECK_EQ(rootResp.status, 200);
+  CHECK_EQ(rootResp.body, readDisk(diskRoot, "index.html"));
+
+  const Resp qZero = s.request("GET", "/index.html", {}, false, false,
+                               {"Accept-Encoding: gzip;q=0"});
+  CHECK_EQ(qZero.status, 200);
+  CHECK(qZero.header("content-encoding").empty());
+  CHECK_EQ(qZero.body, readDisk(diskRoot, "index.html"));
+
+  const Resp headGz = s.request("HEAD", "/index.html", {}, false, false,
+                                {"Accept-Encoding: gzip"});
+  CHECK_EQ(headGz.status, 200);
+  CHECK(headGz.body.empty());
+  CHECK_EQ(headGz.header("content-encoding"), std::string("gzip"));
 }
 
 EDT_TEST_MAIN()

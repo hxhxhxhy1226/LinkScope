@@ -1,6 +1,7 @@
 #include "hal/can_transport.h"
 
 #include <windows.h>
+#include <shlobj.h>
 
 #include <algorithm>
 #include <array>
@@ -14,7 +15,10 @@
 #include <utility>
 
 #include "core/clock.h"
+#include "core/gzip.h"
 #include "core/strings.h"
+#include "edt_version.h"
+#include "webserver/embedded_assets.h"
 
 namespace edt::hal {
 namespace {
@@ -757,6 +761,98 @@ bool ZlgCanDllTransport::shutdown(int timeoutMs) {
   return true;
 }
 
+bool verifyFileCrcAndSizeW(const std::wstring& path, size_t expectedSize, uint32_t expectedCrc) {
+  HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return false;
+  LARGE_INTEGER sz{};
+  bool ok = false;
+  if (GetFileSizeEx(h, &sz) && sz.QuadPart == static_cast<LONGLONG>(expectedSize)) {
+    std::vector<uint8_t> buf(expectedSize);
+    size_t total = 0;
+    bool readOk = true;
+    while (readOk && total < expectedSize) {
+      DWORD got = 0;
+      readOk = ReadFile(h, buf.data() + total, static_cast<DWORD>(expectedSize - total), &got,
+                        nullptr) &&
+               got > 0;
+      total += got;
+    }
+    if (readOk && edt::gzip::crc32(buf.data(), buf.size()) == expectedCrc) ok = true;
+  }
+  CloseHandle(h);
+  return ok;
+}
+
+std::wstring ensureEmbeddedZlgDllExtracted() {
+  const assets::EmbeddedAsset* asset = assets::embeddedZlgCanDll();
+  if (!asset || !asset->gzData || asset->rawSize == 0) return {};
+
+  static std::mutex extractMu;
+  std::lock_guard<std::mutex> lock(extractMu);
+
+  std::wstring base;
+  PWSTR knownPath = nullptr;
+  if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_CREATE, nullptr, &knownPath)) &&
+      knownPath != nullptr) {
+    base.assign(knownPath);
+    CoTaskMemFree(knownPath);
+  } else {
+    if (knownPath != nullptr) CoTaskMemFree(knownPath);
+    wchar_t buf[MAX_PATH * 4]{};
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, static_cast<DWORD>(std::size(buf)));
+    if (n > 0 && n < std::size(buf)) {
+      base.assign(buf, n);
+    } else {
+      n = GetTempPathW(static_cast<DWORD>(std::size(buf)), buf);
+      if (n > 0 && n < std::size(buf)) base.assign(buf, n);
+    }
+  }
+  if (base.empty()) return {};
+  while (!base.empty() && (base.back() == L'\\' || base.back() == L'/')) base.pop_back();
+
+  const std::wstring dir1 = base + L"\\LinkScope";
+  const std::wstring dir2 = dir1 + L"\\runtime";
+  const std::wstring dir3 = dir2 + L"\\v" + edt::str::widen(EDT_VERSION_STRING);
+  CreateDirectoryW(dir1.c_str(), nullptr);
+  CreateDirectoryW(dir2.c_str(), nullptr);
+  CreateDirectoryW(dir3.c_str(), nullptr);
+
+  const std::wstring dst = dir3 + L"\\zlgcan.dll";
+  if (verifyFileCrcAndSizeW(dst, asset->rawSize, asset->crc32)) return dst;
+
+  auto raw = edt::gzip::decompress(asset->gzData, asset->gzSize, asset->rawSize + 64);
+  if (!raw || raw->size() != asset->rawSize ||
+      edt::gzip::crc32(raw->data(), raw->size()) != asset->crc32) {
+    return {};
+  }
+  const std::wstring tmp =
+      dst + L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp";
+  HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                         FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (h == INVALID_HANDLE_VALUE) {
+    return verifyFileCrcAndSizeW(dst, asset->rawSize, asset->crc32) ? dst : std::wstring{};
+  }
+  size_t writtenTotal = 0;
+  bool writeOk = true;
+  while (writeOk && writtenTotal < raw->size()) {
+    DWORD written = 0;
+    writeOk = WriteFile(h, raw->data() + writtenTotal,
+                        static_cast<DWORD>(raw->size() - writtenTotal), &written, nullptr) &&
+              written > 0;
+    writtenTotal += written;
+  }
+  CloseHandle(h);
+  if (writeOk) {
+    if (MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+      return dst;
+    }
+  }
+  DeleteFileW(tmp.c_str());
+  // Another process may already hold dst open with identical content.
+  return verifyFileCrcAndSizeW(dst, asset->rawSize, asset->crc32) ? dst : std::wstring{};
+}
+
 }  // namespace
 
 ZlgDllStatus probeZlgCanDll(std::string_view searchDirOverride) {
@@ -773,6 +869,13 @@ ZlgDllStatus probeZlgCanDll(std::string_view searchDirOverride) {
   const std::wstring rootCandidate = dir + L"\\zlgcan.dll";
   if (fileExistsW(rootCandidate)) {
     return ZlgDllStatus{true, edt::str::narrow(rootCandidate), "已发现 64 位 zlgcan.dll"};
+  }
+  if (searchDirOverride.empty()) {
+    const std::wstring extracted = ensureEmbeddedZlgDllExtracted();
+    if (!extracted.empty()) {
+      return ZlgDllStatus{true, edt::str::narrow(extracted),
+                          "已就绪内置 64 位 zlgcan.dll"};
+    }
   }
   return ZlgDllStatus{false, "",
                       "未在程序目录或 drivers\\zlgcan.dll 下找到 64 位 zlgcan.dll（原生串口协议模式无需该文件）"};

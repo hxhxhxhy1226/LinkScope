@@ -11,7 +11,14 @@ $ErrorActionPreference = "Stop"
 
 $repo = Get-RepoRoot
 $ver = Get-ProjectVersion
-$tc = Resolve-BuildToolchain -Preferred $Toolchain
+
+# Prefer MSVC when available in auto mode for the smallest self-contained Win32 binary.
+$preferred = $Toolchain
+if ($preferred -eq "auto") {
+    $vsProbe = Resolve-BuildToolchain -Preferred "msvc"
+    if ($vsProbe.Ok) { $preferred = "msvc" }
+}
+$tc = Resolve-BuildToolchain -Preferred $preferred
 if (-not $tc.Ok) {
     Write-Host "[ERROR] $($tc.Reason)" -ForegroundColor Red
     foreach ($line in $tc.HelpText) { Write-Host "  $line" -ForegroundColor Yellow }
@@ -40,15 +47,18 @@ if ($SkipTests) {
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $pkgName = "EmbeddedDebugTerminal-$ver-win64"
+$singleExeName = "LinkScope-$ver-win64.exe"
 $installDir = Join-Path $OutDir $pkgName
+$singleExePath = Join-Path $OutDir $singleExeName
 $zipPath = Join-Path $OutDir "$pkgName.zip"
 $shaPath = Join-Path $OutDir "SHA256SUMS-$ver.txt"
 
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 if (Test-Path -LiteralPath $installDir) { Remove-Item -LiteralPath $installDir -Recurse -Force }
+if (Test-Path -LiteralPath $singleExePath) { Remove-Item -LiteralPath $singleExePath -Force }
 if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
 
-Write-Host "`n[Install] 安装便携目录到 $installDir ..." -ForegroundColor Cyan
+Write-Host "`n[Install] 安装单文件精简便携目录到 $installDir ..." -ForegroundColor Cyan
 $installArgs = @("--install", $BuildDir, "--prefix", $installDir)
 if ($tc.IsMultiConfig) { $installArgs += @("--config", "Release") }
 & $tc.CMake.CMake @installArgs
@@ -57,8 +67,6 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $exePath = Join-Path $installDir "EmbeddedDebugTerminal.exe"
 $requiredFiles = @(
     "EmbeddedDebugTerminal.exe",
-    "web\index.html",
-    "drivers\zlgcan.dll",
     "licenses\cpp-httplib-LICENSE.txt",
     "licenses\nlohmann-json-LICENSE.txt"
 )
@@ -86,11 +94,16 @@ if ($objdump) {
     Write-Host ("[DLL Audit] 仅依赖 Windows 系统 DLL（{0} 项），跨机免运行库校验通过。" -f $imports.Count) -ForegroundColor Green
 }
 
+Write-Host "[SingleFile] 生成免解压单文件版 $singleExePath ..." -ForegroundColor Cyan
+Copy-Item -LiteralPath $exePath -Destination $singleExePath -Force
+
 Write-Host "[Zip] 生成便携压缩包 $zipPath ..." -ForegroundColor Cyan
 Compress-Archive -Path $installDir -DestinationPath $zipPath -CompressionLevel Optimal -Force
 
 Write-Host "[SHA256] 生成校验清单 $shaPath ..." -ForegroundColor Cyan
 $hashLines = New-Object System.Collections.Generic.List[string]
+$singleHash = (Get-FileHash -LiteralPath $singleExePath -Algorithm SHA256).Hash.ToLowerInvariant()
+$hashLines.Add("$singleHash  $singleExeName")
 $zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
 $hashLines.Add("$zipHash  $pkgName.zip")
 Get-ChildItem -LiteralPath $installDir -Recurse -File | Sort-Object FullName | ForEach-Object {
@@ -100,7 +113,10 @@ Get-ChildItem -LiteralPath $installDir -Recurse -File | Sort-Object FullName | F
 }
 Set-Content -LiteralPath $shaPath -Value $hashLines -Encoding ASCII
 
-Write-Host "`n[PACKAGED] 便携版已就绪：" -ForegroundColor Green
+$exeSizeMB = [math]::Round((Get-Item -LiteralPath $singleExePath).Length / 1MB, 2)
+$zipSizeMB = [math]::Round((Get-Item -LiteralPath $zipPath).Length / 1MB, 2)
+Write-Host "`n[PACKAGED] 单文件与便携版已就绪：" -ForegroundColor Green
+Write-Host "  单文件: $singleExePath ($exeSizeMB MiB，下载即双击运行)"
+Write-Host "  便携包: $zipPath ($zipSizeMB MiB)"
 Write-Host "  目录  : $installDir"
-Write-Host "  压缩包: $zipPath"
 Write-Host "  校验和: $shaPath"
