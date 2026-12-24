@@ -316,7 +316,7 @@ await test('can.js handles SSE frames, 6 filters, direction-isolated merge, TX i
     projectRevision: '2',
     capabilities: { can: true, rawSend: { canFd: false } },
     limits: { maxSendBytes: 1048576 },
-    server: { name: 'EmbeddedDebugTerminal', version: '0.9.6' },
+    server: { name: 'EmbeddedDebugTerminal', version: '0.9.7' },
     session: { expiresAtUs: '9999999999999' },
     serverTimeUs: '1000000',
     project: {

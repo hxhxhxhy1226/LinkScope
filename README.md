@@ -9,7 +9,7 @@
 Windows C++17 原生服务独占底层硬件通信，系统浏览器提供零外部依赖的离线工作台。<br>
 点击左侧通道即刻直切接收页面，RTT 日志五色分级高亮，收发每一字节真实可核。
 
-![version](https://img.shields.io/badge/version-0.9.6-0969da)
+![version](https://img.shields.io/badge/version-0.9.7-0969da)
 ![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0969da)
 ![Backend](https://img.shields.io/badge/C%2B%2B17-Native%20Win32-1a7f37)
 ![License](https://img.shields.io/badge/License-MIT-1a7f37)
@@ -32,7 +32,7 @@ LinkScope 面向**嵌入式固件开发与现场多协议联调**，由 Windows 
 | **左侧通道一键直切** | 点击左侧通道栏图标或卡片，直接联动切换当前通道与终端接收视图，去除顶部冗余通道下拉框，并保留「全部通道」一键混排按钮。 |
 | **高密度视口与可折叠发送栏** | 单行工具头合并循环设置、单行 Hex 预览与多条双列紧凑布局，并支持发送区一键「收起/展开」，把更大纵向空间留给收发数据显示。 |
 | **J-Link RTT 五色日志与芯片库** | 支持 USB 探针直连（自动定位本机 `JLink.exe`、自动启动内核、内置常见芯片库并支持从 `JLink_x64.dll` 检索全量芯片型号）与 Telnet 桥接；接收文本自动按 `I/`（蓝）、`D/`（绿）、`W/`（橙黄）、`E/`（红）及其他前缀（紫）分级着色。 |
-| **串口与网络全通道** | SetupAPI 串口枚举、自定义波特率、运行态 `DTR / RTS` 实时引脚控制（硬件流控自动保护 RTS）；TCP 客户端、多客户端服务端（指定对端收发）及严格保留包边界的 UDP 数据报。 |
+| **串口与网络全通道** | SetupAPI 串口枚举、1200–12M 常用预设及任意自定义波特率（软件无硬上限，严格回读核对驱动配置）、流式跨包 UTF-8 零乱码解码与波特率自适应防拆包、运行态 `DTR / RTS` 实时引脚控制；TCP 客户端、多客户端服务端（指定对端收发）及严格保留包边界的 UDP 数据报。 |
 | **全模式校验与循环发送** | `Hex`、`文本 UTF-8`、`Base64` 全模式可选 `CRLF / LF / CR` 换行，支持 `Sum8`、`XOR8`、`CRC16-Modbus`、`CRC16-CCITT` 自动追加及跳过帧头 `0–4 B`；支持完结后延时单条循环与 `Alt+↑/↓` 历史回溯。 |
 | **多条分页与文件分包** | 双列 10 槽位 × 20 页多条面板，支持勾选序列循环、`0–9` / `Alt+0–9` 快捷键触发、JSON 导入导出与工程同步；支持最大 `16 MiB` 本地文件按 `64–4096 B` 惰性分包下发与确认字节进度追踪。 |
 | **VOFA+ 兼容实时波形** | 内置 `FireWater`（CSV/KV 文本）、`JustFloat`（IEEE-754 float32 LE）与 `CustomFrame`（自定义帧头/类型/缩放/校验）三引擎，支持 16 通道 × 5000 点历史、双游标测量、缩放平移、CSV 导出与底部快捷调参。 |
@@ -48,11 +48,11 @@ LinkScope 面向**嵌入式固件开发与现场多协议联调**，由 Windows 
 
 ## 快速开始
 
-### 方式一：下载免编译便携版（推荐，开箱即用）
+### 方式一：下载单文件免解压版（推荐，下载即双击运行）
 
-1. 前往 [GitHub Releases](../../releases/latest) 下载 `EmbeddedDebugTerminal-*-win64.zip`。
-2. 完整解压到任意目录（支持中文与空格路径；请保持 `EmbeddedDebugTerminal.exe`、`web/`、`drivers/` 与 `licenses/` 相对位置不变）。
-3. 双击 `EmbeddedDebugTerminal.exe` 即可自动在系统默认浏览器打开调试工作台；右下角托盘图标支持随时重新打开页面或安全退出。
+1. 前往 [GitHub Releases](../../releases/latest) 直接下载单文件可执行程序 `LinkScope-*-win64.exe`（约 **1.8 MB**，已内置 gzip 压缩的离线 Web 工作台与可选 `zlgcan.dll`，无需解压任何附加文件夹）。
+2. 双击 `LinkScope-*-win64.exe` 即可自动在系统默认浏览器打开调试工作台；右下角托盘图标支持随时重新打开页面或安全退出。
+3. 如需附带开源许可证与说明文档的归档包，也可在同一发布页下载精简便携包 `EmbeddedDebugTerminal-*-win64.zip`（约 **1.0 MB**）。
 
 > **跨机零运行库依赖**：主程序静态链接 C++ 运行库，仅依赖 Windows 10/11 系统自带 DLL，无需安装 Qt、Electron、Node.js、MinGW 或 VC++ 运行库。  
 > 仅当使用 **CANFD 的可选 `zlgcan.dll` 驱动模式** 时需系统包含 Microsoft Visual C++ 2015–2022 x64 运行库（默认 `native` USB-CDC 协议无需该运行库）；仅当使用 **J-Link RTT USB 直连** 时需本机安装 SEGGER J-Link 软件包。
