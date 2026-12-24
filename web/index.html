@@ -11,6 +11,18 @@
 </head>
 <body data-view="terminal">
 <div id="banner" class="banner" role="alert" hidden></div>
+<div id="update-bar" class="update-bar" role="status" aria-live="polite" hidden>
+  <svg class="svg-ico update-bar-ico" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+  <span id="update-bar-msg" class="update-bar-msg"></span>
+  <div class="update-bar-actions">
+    <button type="button" id="update-bar-detail" class="small btn-plain">查看更新</button>
+    <a id="update-bar-download" class="btn-link primary small" href="https://github.com/hxhxhxhy1226/LinkScope/releases/latest" target="_blank" rel="noopener noreferrer">下载新版</a>
+    <button type="button" id="update-bar-ignore" class="small btn-plain">忽略此版本</button>
+    <button type="button" id="update-bar-close" class="ibtn" title="本次暂不提醒" aria-label="本次暂不提醒">
+      <svg class="svg-ico" aria-hidden="true" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+    </button>
+  </div>
+</div>
 <div class="app" id="app">
 <div id="drawer-backdrop" class="drawer-backdrop"></div>
 <aside id="drawer" class="drawer" aria-label="导航和通道">
@@ -67,6 +79,7 @@
       <li>
         <button type="button" id="nav-settings" class="nav-item rail-btn" aria-label="设置">
           <svg class="svg-ico" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 1v4M12 19v4M4.2 4.2l2.8 2.8M17 17l2.8 2.8M1 12h4M19 12h4M4.2 19.8L7 17M17 7l2.8-2.8"/></svg>
+          <span id="nav-settings-dot" class="nav-badge-dot" aria-hidden="true" hidden></span>
           <span class="nav-lbl">设置</span>
           <span class="tip" aria-hidden="true">设置</span>
         </button>
@@ -85,7 +98,7 @@
   <section class="picker channel-bar sub" aria-labelledby="picker-title">
     <div class="sub-hd">
       <div class="sub-brand-title">LinkScope</div>
-      <p>嵌入式调试助手 · <span id="side-version">v0.9.7</span></p>
+      <p class="sub-ver-row">嵌入式调试助手 · <span id="side-version">v0.9.7</span><button type="button" id="side-update-pill" class="side-upd-pill" hidden>有新版</button></p>
     </div>
     <div class="picker-head sub-sec">
       <h2 id="picker-title">通道</h2>
@@ -972,6 +985,36 @@
           </div>
         </section>
 
+        <section class="panel" aria-labelledby="h-set-updates">
+          <div class="panel-hd p-hd">
+            <h3 id="h-set-updates">软件更新</h3>
+            <div class="right"><span id="upd-state-pill" class="pill-badge mono">—</span></div>
+          </div>
+          <div class="panel-bd flush-bd">
+            <div class="set-row">
+              <div>
+                <div class="sl" id="upd-status-title">检查软件更新</div>
+                <div class="sd" id="upd-status-desc">查询 GitHub Releases 最新正式版本</div>
+              </div>
+              <div class="ctl-wrap upd-ctls">
+                <button type="button" id="btn-view-update" class="btn-green small" hidden>查看新版本</button>
+                <button type="button" id="btn-unignore-update" class="btn-plain small" hidden>恢复提醒</button>
+                <button type="button" id="btn-check-update" class="primary small">检查更新</button>
+              </div>
+            </div>
+            <div class="set-row">
+              <div>
+                <div class="sl">启动时自动检查更新</div>
+                <div class="sd">仅由本机后台向 GitHub Releases 查询最新版本号，不上传设备数据或个人信息；离线自动静默跳过</div>
+              </div>
+              <div class="ctl-wrap">
+                <label class="sw"><input type="checkbox" id="set-auto-update" checked aria-label="启动时自动检查更新"><i></i></label>
+              </div>
+            </div>
+          </div>
+          <p id="upd-note" class="result-line upd-note" aria-live="polite"></p>
+        </section>
+
         <section class="panel" aria-labelledby="h-set-about">
           <div class="panel-hd p-hd"><h3 id="h-set-about">会话与关于</h3></div>
           <div class="panel-bd">
@@ -994,7 +1037,7 @@
               <li>cpp-httplib v0.24.0 · MIT License</li>
               <li>nlohmann/json 3.12.0 · MIT License</li>
             </ul>
-            <p class="hint">数据仅保留在本机，零外部网络请求；完整许可证位于程序目录 licenses 文件夹。</p>
+            <p class="hint">设备数据仅保留在本机，页面零外部资源依赖；仅在开启「启动时自动检查更新」或手动检查时由本机后台查询 GitHub Releases 版本号。</p>
           </div>
         </section>
       </div>
@@ -1742,6 +1785,29 @@
       <button type="button" id="jdev-cancel" class="btn-plain">取消</button>
       <button type="button" id="jdev-ok" class="primary" disabled>确定</button>
     </div>
+  </div>
+</dialog>
+
+<!-- 软件更新详情弹窗 -->
+<dialog id="dlg-update" class="dlg dlg-wide sheet-dlg" aria-labelledby="upd-dlg-title">
+  <div class="modal-hd sheet-hd">
+    <button type="button" id="upd-dlg-close" class="sheet-x icon-btn" aria-label="关闭弹窗">
+      <svg class="svg-ico" aria-hidden="true" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+    </button>
+    <h2 id="upd-dlg-title">发现新版本</h2>
+    <p id="upd-dlg-sub" class="sheet-sub"></p>
+  </div>
+  <div class="modal-bd sheet-bd">
+    <p id="upd-dlg-asset" class="upd-asset mono" hidden></p>
+    <p class="upd-tip">提示：下载新版单文件 EXE 后直接双击运行即可，程序会自动识别后台旧版本并提示一键平滑切换，工程文件完全兼容。</p>
+    <h4 class="upd-notes-hd">更新说明</h4>
+    <pre id="upd-dlg-notes" class="upd-notes"></pre>
+  </div>
+  <div class="dlg-actions modal-ft sheet-ft">
+    <button type="button" id="upd-dlg-ignore" class="btn-plain">忽略此版本</button>
+    <button type="button" id="upd-dlg-later" class="btn-plain">稍后提醒</button>
+    <a id="upd-dlg-release" class="btn-link btn-plain" href="https://github.com/hxhxhxhy1226/LinkScope/releases/latest" target="_blank" rel="noopener noreferrer">查看发布页</a>
+    <a id="upd-dlg-download" class="btn-link primary sheet-primary" href="https://github.com/hxhxhxhy1226/LinkScope/releases/latest" target="_blank" rel="noopener noreferrer">直接下载新版</a>
   </div>
 </dialog>
 

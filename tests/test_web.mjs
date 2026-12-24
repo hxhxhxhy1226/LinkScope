@@ -120,7 +120,7 @@ globalThis.document = {
     ? [...radios.values()].find((r) => r.checked)
     : radios.get(query.match(/value="([^"]+)"/)?.[1]),
   querySelectorAll: (query) => query === 'dialog'
-    ? [get('dlg-confirm'), get('dlg-channel'), get('dlg-jlink-device'), get('dlg-can-info'), get('dlg-can-filters'), get('dlg-can-subcfg'), get('dlg-can-calc')]
+    ? [get('dlg-confirm'), get('dlg-channel'), get('dlg-jlink-device'), get('dlg-can-info'), get('dlg-can-filters'), get('dlg-can-subcfg'), get('dlg-can-calc'), get('dlg-update')]
     : query === 'input[name="term-view"]' ? [...viewRadios.values()]
       : query === 'input[name="filter-dir"]' ? [...dirRadios.values()]
         : query === 'input[name="send-mode"]' ? [...modeRadios.values()]
@@ -147,6 +147,7 @@ const { initChannelDialog, openChannelDialog } = await import(moduleUrl('channel
 const { initChannels } = await import(moduleUrl('channels'));
 const { initTerminal, applyTerminalFilter, classifyRttLogLine, getTerminalFilter } = await import(moduleUrl('terminal'));
 const { initAnalysis } = await import(moduleUrl('analysis'));
+const updates = await import(moduleUrl('updates'));
 const checksum = await import(moduleUrl('checksum'));
 const multisend = await import(moduleUrl('multisend'));
 const filesend = await import(moduleUrl('file-send'));
@@ -1416,4 +1417,95 @@ await test('High-baud serial presets (3M/4M/6M/12M) and streaming UTF-8 / CH340 
     await chooseView('auto');
     select('a');
   }
+});
+
+await test('update reminder bar, modal XSS safety, dismiss and auto-check toggle', async () => {
+  pending.splice(0);
+  assert.equal(updates.isSafeReleaseUrl('https://github.com/hxhxhxhy1226/LinkScope/releases/tag/v0.9.9'), true);
+  assert.equal(updates.isSafeReleaseUrl('https://evil.example/releases/tag/v0.9.9'), false);
+  assert.equal(updates.isSafeReleaseUrl('javascript:alert(1)'), false);
+
+  updates.initUpdates();
+  const sampleUpdate = {
+    currentVersion: '0.9.8',
+    autoCheck: true,
+    checking: false,
+    status: 'update_available',
+    updateAvailable: true,
+    ignoredVersion: null,
+    dismissed: false,
+    checkedAtUs: '1766560000000000',
+    error: null,
+    latest: {
+      version: '0.9.9',
+      tag: 'v0.9.9',
+      name: 'LinkScope v0.9.9',
+      publishedAt: '2026-12-25T10:00:00Z',
+      releaseUrl: 'https://github.com/hxhxhxhy1226/LinkScope/releases/tag/v0.9.9',
+      downloadUrl: 'https://github.com/hxhxhxhy1226/LinkScope/releases/download/v0.9.9/LinkScope-0.9.9-win64.exe',
+      downloadName: 'LinkScope-0.9.9-win64.exe',
+      downloadSize: 1880000,
+      notes: 'Highlights <script>alert(1)</script>',
+    },
+  };
+
+  const loadP = updates.loadUpdates();
+  assert.equal(requests.at(-1).url, '/api/v1/updates');
+  pending.shift()(response(sampleUpdate));
+  await loadP;
+
+  assert.equal(get('update-bar').hidden, false);
+  assert.match(get('update-bar-msg').textContent, /发现新版本 v0\.9\.9/);
+  assert.equal(get('nav-settings-dot').hidden, false);
+  assert.equal(get('side-update-pill').hidden, false);
+  assert.equal(get('btn-view-update').hidden, false);
+  assert.equal(get('update-bar-download').getAttribute('href'), sampleUpdate.latest.downloadUrl);
+
+  // Open detail modal and verify plain-text rendering & verified hrefs.
+  await get('update-bar-detail').fire('click');
+  assert.equal(get('dlg-update').open, true);
+  assert.equal(get('upd-dlg-notes').textContent, 'Highlights <script>alert(1)</script>');
+  assert.equal(get('upd-dlg-download').getAttribute('href'), sampleUpdate.latest.downloadUrl);
+  assert.equal(get('upd-dlg-release').getAttribute('href'), sampleUpdate.latest.releaseUrl);
+
+  // Dismiss version -> POST /api/v1/updates/dismiss hides banner and closes modal.
+  const ignP = get('upd-dlg-ignore').fire('click');
+  assert.equal(requests.at(-1).url, '/api/v1/updates/dismiss');
+  assert.deepEqual(JSON.parse(requests.at(-1).init.body), { version: '0.9.9' });
+  pending.shift()(response({ ...sampleUpdate, ignoredVersion: '0.9.9', dismissed: true }));
+  await ignP;
+  assert.equal(get('update-bar').hidden, true);
+  assert.equal(get('nav-settings-dot').hidden, true);
+  assert.equal(get('dlg-update').open, false);
+  assert.equal(get('btn-unignore-update').hidden, false);
+
+  // Toggle auto-check preference -> PUT /api/v1/updates/settings.
+  get('set-auto-update').checked = false;
+  const togP = get('set-auto-update').fire('change');
+  assert.equal(requests.at(-1).url, '/api/v1/updates/settings');
+  assert.deepEqual(JSON.parse(requests.at(-1).init.body), { autoCheck: false });
+  pending.shift()(response({ ...sampleUpdate, autoCheck: false, dismissed: true }));
+  await togP;
+  assert.match(get('upd-note').textContent, /已关闭启动时自动检查更新/);
+
+  // Manual check returning up_to_date.
+  const chkP = get('btn-check-update').fire('click');
+  assert.equal(requests.at(-1).url, '/api/v1/updates/check');
+  assert.deepEqual(JSON.parse(requests.at(-1).init.body), { force: true });
+  pending.shift()(response({
+    currentVersion: '0.9.9',
+    autoCheck: false,
+    checking: false,
+    status: 'up_to_date',
+    updateAvailable: false,
+    ignoredVersion: null,
+    dismissed: false,
+    checkedAtUs: '1766560100000000',
+    error: null,
+    latest: sampleUpdate.latest,
+  }));
+  await chkP;
+  assert.equal(get('update-bar').hidden, true);
+  assert.equal(get('btn-view-update').hidden, true);
+  assert.match(get('upd-note').textContent, /已是最新版本/);
 });

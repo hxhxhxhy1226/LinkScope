@@ -15,6 +15,7 @@
 
 #include "core/auth.h"
 #include "core/engine.h"
+#include "core/update_checker.h"
 
 namespace edt::server {
 
@@ -23,6 +24,7 @@ struct ServerOptions {
   size_t threads = 32;               // worker threads; an open event stream holds one
   size_t maxQueuedConnections = 64;  // accepted connections waiting for a thread
   int heartbeatMs = 5000;            // idle time before an event-stream heartbeat
+  std::shared_ptr<update::UpdateChecker> updateChecker;  // null -> offline in-memory instance
 };
 
 class ApiServer {

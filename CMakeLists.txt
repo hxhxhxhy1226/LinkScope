@@ -72,7 +72,7 @@ target_compile_definitions(edt_lib PUBLIC
   _WIN32_WINNT=0x0A00 WINVER=0x0A00 NOMINMAX WIN32_LEAN_AND_MEAN
   UNICODE _UNICODE)
 target_link_libraries(edt_lib PUBLIC
-  ws2_32 iphlpapi setupapi advapi32 bcrypt ole32 oleaut32 uuid shell32 user32)
+  ws2_32 iphlpapi setupapi advapi32 bcrypt ole32 oleaut32 uuid shell32 user32 winhttp)
 
 set(EDT_STATIC_FLAGS "")
 set(EDT_RELEASE_LINK_FLAGS "")

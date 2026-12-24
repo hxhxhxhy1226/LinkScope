@@ -350,11 +350,21 @@ Json reasonJson(const char* reason) {
 
 struct ApiServer::Impl {
   Impl(engine::Engine& e, auth::SessionManager& s, ServerOptions o)
-      : engine(e), sessions(s), opt(std::move(o)) {}
+      : engine(e), sessions(s), opt(std::move(o)) {
+    if (opt.updateChecker) {
+      updater = opt.updateChecker;
+    } else {
+      update::Options upOpt;
+      upOpt.enableNetwork = false;
+      upOpt.persistPrefs = false;
+      updater = std::make_shared<update::UpdateChecker>(std::move(upOpt));
+    }
+  }
 
   engine::Engine& engine;
   auth::SessionManager& sessions;
   const ServerOptions opt;
+  std::shared_ptr<update::UpdateChecker> updater;
   httplib::Server svr;
   std::thread thread;
   std::mutex stateMu;  // start() and stop()
@@ -784,6 +794,65 @@ void ApiServer::Impl::addRoutes() {
   svr.Put("/api/v1/projects/settings", withBody(&E::updateSettings));
   svr.Post("/api/v1/projects/load", withBody(&E::loadProject));
   svr.Post("/api/v1/projects/save", withBody(&E::saveProject));
+  svr.Get("/api/v1/updates", route(A::Session, B::None, nullptr, [this](Ctx&, Response& res) {
+            writeResult(res, okResult(updater->snapshot().toJson()));
+          }));
+  svr.Post("/api/v1/updates/check",
+           route(A::Session, B::Required, nullptr, [this](Ctx& c, Response& res) {
+             if (engine.shuttingDown()) return writeError(res, shuttingDownError());
+             bool force = true;
+             for (const auto& [k, v] : c.body.items()) {
+               if (k == "force") {
+                 if (!v.is_boolean())
+                   return writeError(res, makeError(400, "invalid_field", "force 应为布尔值", "force"));
+                 force = v.get<bool>();
+               } else {
+                 return writeError(res, badRequest(k + "：未知字段", k));
+               }
+             }
+             writeResult(res, okResult(updater->triggerCheck(force).toJson()));
+           }));
+  svr.Put("/api/v1/updates/settings",
+          route(A::Session, B::Required, nullptr, [this](Ctx& c, Response& res) {
+            if (engine.shuttingDown()) return writeError(res, shuttingDownError());
+            bool hasAuto = false;
+            bool autoCheck = true;
+            for (const auto& [k, v] : c.body.items()) {
+              if (k == "autoCheck") {
+                if (!v.is_boolean())
+                  return writeError(res, makeError(400, "invalid_field", "autoCheck 应为布尔值",
+                                                   "autoCheck"));
+                hasAuto = true;
+                autoCheck = v.get<bool>();
+              } else {
+                return writeError(res, badRequest(k + "：未知字段", k));
+              }
+            }
+            if (!hasAuto) return writeError(res, badRequest("缺少 autoCheck", "autoCheck"));
+            writeResult(res, okResult(updater->setAutoCheck(autoCheck).toJson()));
+          }));
+  svr.Post("/api/v1/updates/dismiss",
+           route(A::Session, B::Required, nullptr, [this](Ctx& c, Response& res) {
+             if (engine.shuttingDown()) return writeError(res, shuttingDownError());
+             bool hasVersion = false;
+             std::string version;
+             for (const auto& [k, v] : c.body.items()) {
+               if (k == "version") {
+                 if (!v.is_string())
+                   return writeError(res, makeError(400, "invalid_field", "version 应为字符串",
+                                                    "version"));
+                 hasVersion = true;
+                 version = v.get<std::string>();
+               } else {
+                 return writeError(res, badRequest(k + "：未知字段", k));
+               }
+             }
+             if (!hasVersion) return writeError(res, badRequest("缺少 version", "version"));
+             if (!version.empty() && !update::parseSemVer(version))
+               return writeError(res, makeError(400, "invalid_field", "version 不是有效的版本号",
+                                                "version"));
+             writeResult(res, okResult(updater->dismissVersion(version).toJson()));
+           }));
   // One path segment; "/" gives an empty name (index.html).
   svr.Get("/:file", [this](const Request& req, Response& res) { serveStatic(req, res); });
 }

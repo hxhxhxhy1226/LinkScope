@@ -19,6 +19,7 @@ import { initModbusFrames } from './modbus-frames.js';
 import { initAnalysis } from './analysis.js';
 import { initPresets } from './presets.js';
 import { initSettings } from './settings.js';
+import { initUpdates, loadUpdates } from './updates.js';
 import { initMultiSend } from './multisend.js';
 import { initFileSend } from './file-send.js';
 import { initWaveform } from './waveform.js';
@@ -335,6 +336,7 @@ async function boot() {
   if (S.server && S.server.version && $('side-version')) $('side-version').textContent = `v${S.server.version}`;
   armExpiry();
   startEvents({ onExpired: expire, onShutdown: shutdown, onSnapshot });
+  loadUpdates();
 }
 
 setUnauthorizedHandler(() => expire());
@@ -349,6 +351,7 @@ initModbusFrames();
 initAnalysis();
 initPresets();
 initSettings();
+initUpdates();
 initMultiSend();
 initFileSend();
 initWaveform();

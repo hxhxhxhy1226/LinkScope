@@ -572,6 +572,7 @@ struct Setup {
   engine::TransportFactory transportFactory;  // default: real network HAL; line tests inject a mock
   int heartbeatMs = 200;
   std::wstring root = webRoot();
+  std::shared_ptr<update::UpdateChecker> updateChecker;
 };
 
 // Engine (real transports, no path picker), session manager and server on 127.0.0.1.
@@ -586,6 +587,7 @@ class Server {
     edt::server::ServerOptions so;
     so.webRoot = s.root;
     so.heartbeatMs = s.heartbeatMs;
+    so.updateChecker = s.updateChecker;
     api = std::make_unique<edt::server::ApiServer>(*eng, *sess, so);
     std::string error;
     port = api->start(&error);
@@ -1315,6 +1317,80 @@ EDT_TEST(http_embedded_static_assets_serve_raw_and_gzip_identically) {
   CHECK_EQ(headGz.status, 200);
   CHECK(headGz.body.empty());
   CHECK_EQ(headGz.header("content-encoding"), std::string("gzip"));
+}
+
+EDT_TEST(http_updates_routes_auth_validation_and_workflow) {
+  update::Options upOpt;
+  upOpt.currentVersion = "0.9.8";
+  upOpt.persistPrefs = false;
+  upOpt.fetcher = [](const std::string&, const std::atomic<bool>&) {
+    update::FetchOutcome out;
+    update::ReleaseInfo r;
+    r.version = "0.9.9";
+    r.tag = "v0.9.9";
+    r.name = "LinkScope v0.9.9";
+    r.publishedAt = "2026-12-25T08:00:00Z";
+    r.releaseUrl = "https://github.com/hxhxhxhy1226/LinkScope/releases/tag/v0.9.9";
+    r.downloadUrl = "https://github.com/hxhxhxhy1226/LinkScope/releases/download/v0.9.9/LinkScope-0.9.9-win64.exe";
+    r.downloadName = "LinkScope-0.9.9-win64.exe";
+    r.downloadSize = 1860000;
+    r.notes = "模拟更新说明";
+    out.ok = true;
+    out.release = std::move(r);
+    return out;
+  };
+  Setup setup;
+  setup.updateChecker = std::make_shared<update::UpdateChecker>(std::move(upOpt));
+  Server s(setup);
+  s.login();
+
+  // Auth / Origin / Host gates + strict validation.
+  checkError(s.request("GET", "/api/v1/updates", {}, false), 401, "unauthorized", {s.token});
+  checkError(s.request("POST", "/api/v1/updates/check", R"({"force":true})", true, false),
+             403, "forbidden_origin");
+  checkError(s.request("POST", "/api/v1/updates/check", R"({"force":"yes"})"),
+             400, "invalid_field");
+  checkError(s.request("POST", "/api/v1/updates/check", R"({"extra":1})"),
+             400, "invalid_request");
+  checkError(s.request("PUT", "/api/v1/updates/settings", R"({})"),
+             400, "invalid_request");
+  checkError(s.request("PUT", "/api/v1/updates/settings", R"({"autoCheck":1})"),
+             400, "invalid_field");
+  checkError(s.request("POST", "/api/v1/updates/dismiss", R"({"version":"not-a-ver"})"),
+             400, "invalid_field");
+
+  // Trigger check -> poll GET /updates -> verify update_available & CSP strictly intact.
+  const Resp checkResp = s.request("POST", "/api/v1/updates/check", R"({"force":true})");
+  CHECK_EQ(checkResp.status, 200);
+  checkSecurityHeaders(checkResp);
+
+  Json latestState;
+  const int64_t deadline = nowMs() + 2000;
+  while (nowMs() < deadline) {
+    const Resp getResp = s.request("GET", "/api/v1/updates");
+    CHECK_EQ(getResp.status, 200);
+    checkSecurityHeaders(getResp);
+    latestState = parseJson(getResp.body);
+    if (!latestState.at("checking").get<bool>()) break;
+    sleepMs(15);
+  }
+  CHECK_EQ(latestState.at("status"), Json("update_available"));
+  CHECK_EQ(latestState.at("updateAvailable"), Json(true));
+  CHECK_EQ(latestState.at("dismissed"), Json(false));
+  CHECK_EQ(latestState.at("latest").at("version"), Json("0.9.9"));
+
+  // Dismiss version -> dismissed=true; clear -> dismissed=false.
+  const Resp disResp = s.request("POST", "/api/v1/updates/dismiss", R"({"version":"0.9.9"})");
+  CHECK_EQ(disResp.status, 200);
+  CHECK_EQ(parseJson(disResp.body).at("dismissed"), Json(true));
+  const Resp clrResp = s.request("POST", "/api/v1/updates/dismiss", R"({"version":""})");
+  CHECK_EQ(clrResp.status, 200);
+  CHECK_EQ(parseJson(clrResp.body).at("dismissed"), Json(false));
+
+  // Toggle autoCheck preference.
+  const Resp setResp = s.request("PUT", "/api/v1/updates/settings", R"({"autoCheck":false})");
+  CHECK_EQ(setResp.status, 200);
+  CHECK_EQ(parseJson(setResp.body).at("autoCheck"), Json(false));
 }
 
 EDT_TEST_MAIN()

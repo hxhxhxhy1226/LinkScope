@@ -4,6 +4,8 @@
 // tokens and tickets are only compared with CHECK(a == b) or CHECK(a != b), so a
 // failing check never prints a credential.
 
+#include <windows.h>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -26,6 +28,7 @@
 #include "core/json.h"
 #include "core/operations.h"
 #include "core/strings.h"
+#include "core/update_checker.h"
 #include "webserver/embedded_assets.h"
 #include "webserver/static_files.h"
 #include "testing.h"
@@ -1268,6 +1271,213 @@ EDT_TEST(gzip_crc32_and_decompress_validation) {
   CHECK(!edt::web::acceptsGzip("deflate, br"));
   CHECK(!edt::web::acceptsGzip("gzip;q=0, deflate"));
   CHECK(!edt::web::acceptsGzip("gzip; q=0.000"));
+}
+
+// --------------------------------------------------------- update checker ----
+
+EDT_TEST(update_semver_parsing_and_comparison) {
+  const auto v097 = update::parseSemVer("0.9.7");
+  const auto v098 = update::parseSemVer("v0.9.8");
+  const auto v010 = update::parseSemVer("V0.10.0");
+  const auto v100 = update::parseSemVer("1.0.0+20261224");
+  const auto vRc1 = update::parseSemVer("v0.9.8-rc.1");
+  const auto vRc2 = update::parseSemVer("0.9.8-rc.2");
+  const auto vRc10 = update::parseSemVer("0.9.8-rc.10");
+  CHECK(v097 && v098 && v010 && v100 && vRc1 && vRc2 && vRc10);
+  CHECK_EQ(v098->canonical(), std::string("0.9.8"));
+  CHECK_EQ(v100->canonical(), std::string("1.0.0"));
+  CHECK(update::compareSemVer(*v097, *v098) < 0);
+  CHECK(update::compareSemVer(*v098, *v010) < 0);
+  CHECK(update::compareSemVer(*v010, *v100) < 0);
+  CHECK(update::compareSemVer(*vRc1, *v098) < 0);   // prerelease < stable
+  CHECK(update::compareSemVer(*vRc1, *vRc2) < 0);
+  CHECK(update::compareSemVer(*vRc2, *vRc10) < 0);  // numeric prerelease precedence
+  CHECK_EQ(update::compareSemVer(*v098, *update::parseSemVer("0.9.8+abc")), 0);
+
+  for (const char* bad : {"", "1", "1.2", "1.2.3.4", "01.2.3", "1.02.3", "v1.2.3-",
+                          "1.2.-1", "1.2.a", "v1.2.3-rc..1", "1.2.3-bad$char"}) {
+    CHECK(!update::parseSemVer(bad).has_value());
+  }
+}
+
+EDT_TEST(update_github_json_and_redirect_parsing_and_url_security) {
+  CHECK(update::isAllowedReleaseUrl(
+      "https://github.com/hxhxhxhy1226/LinkScope/releases/tag/v0.9.8"));
+  CHECK(!update::isAllowedReleaseUrl("http://github.com/hxhxhxhy1226/LinkScope/releases/latest"));
+  CHECK(!update::isAllowedReleaseUrl("https://evil.example/hxhxhxhy1226/LinkScope/releases/latest"));
+  CHECK(!update::isAllowedReleaseUrl("https://github.com/hxhxhxhy1226/LinkScope/../other"));
+  CHECK(!update::isAllowedReleaseUrl("javascript:alert(1)"));
+
+  const std::string payload = R"({
+    "tag_name": "v0.9.9",
+    "name": "LinkScope v0.9.9",
+    "draft": false,
+    "prerelease": false,
+    "published_at": "2026-12-25T10:00:00Z",
+    "html_url": "https://github.com/hxhxhxhy1226/LinkScope/releases/tag/v0.9.9",
+    "body": "Line 1\r\nLine 2\r\n",
+    "assets": [
+      {
+        "name": "EmbeddedDebugTerminal-0.9.9-win64.zip",
+        "size": 1024000,
+        "browser_download_url": "https://github.com/hxhxhxhy1226/LinkScope/releases/download/v0.9.9/EmbeddedDebugTerminal-0.9.9-win64.zip"
+      },
+      {
+        "name": "LinkScope-0.9.9-win64.exe",
+        "size": 1850000,
+        "browser_download_url": "https://github.com/hxhxhxhy1226/LinkScope/releases/download/v0.9.9/LinkScope-0.9.9-win64.exe"
+      }
+    ]
+  })";
+  const auto parsed = update::parseGitHubReleaseJson(payload);
+  CHECK(parsed.has_value());
+  CHECK_EQ(parsed->version, std::string("0.9.9"));
+  CHECK_EQ(parsed->tag, std::string("v0.9.9"));
+  CHECK_EQ(parsed->downloadName, std::string("LinkScope-0.9.9-win64.exe"));
+  CHECK_EQ(parsed->downloadSize, uint64_t{1850000});
+  CHECK_EQ(parsed->notes, std::string("Line 1\nLine 2"));
+
+  // Spoofed URLs must be rejected/sanitized.
+  const std::string spoofed = R"({
+    "tag_name": "v0.9.9",
+    "html_url": "https://evil.example/phish",
+    "assets": [{ "name": "LinkScope-0.9.9-win64.exe", "size": 100, "browser_download_url": "https://evil.example/malware.exe" }]
+  })";
+  const auto clean = update::parseGitHubReleaseJson(spoofed);
+  CHECK(clean.has_value());
+  CHECK(update::isAllowedReleaseUrl(clean->releaseUrl));
+  CHECK(clean->downloadUrl.empty());
+
+  // Draft & prerelease rejected.
+  CHECK(!update::parseGitHubReleaseJson(R"({"tag_name":"v0.9.9","draft":true})").has_value());
+  CHECK(!update::parseGitHubReleaseJson(R"({"tag_name":"v0.9.9","prerelease":true})").has_value());
+  CHECK(!update::parseGitHubReleaseJson(R"({"tag_name":"v0.9.9-rc.1"})").has_value());
+
+  // Redirect fallback parser.
+  const auto redir = update::parseGitHubRedirectLocation(
+      "https://github.com/hxhxhxhy1226/LinkScope/releases/tag/v0.10.1");
+  CHECK(redir.has_value());
+  CHECK_EQ(redir->version, std::string("0.10.1"));
+  CHECK_EQ(redir->downloadName, std::string("LinkScope-0.10.1-win64.exe"));
+  CHECK(update::isAllowedReleaseUrl(redir->downloadUrl));
+  CHECK(!update::parseGitHubRedirectLocation("https://evil.example/releases/tag/v1.0.0").has_value());
+}
+
+EDT_TEST(update_checker_lifecycle_cache_prefs_and_dismiss) {
+  wchar_t tmpBuf[MAX_PATH]{};
+  const DWORD n = GetTempPathW(MAX_PATH, tmpBuf);
+  CHECK(n > 0 && n < MAX_PATH);
+  const std::wstring prefsFile =
+      std::wstring(tmpBuf, n) + L"linkscope_update_test_" +
+      std::to_wstring(GetCurrentProcessId()) + L"_" +
+      std::to_wstring(edt::clock::monotonicUs()) + L".json";
+  DeleteFileW(prefsFile.c_str());
+
+  std::atomic<int> fetchCalls{0};
+  std::atomic<int> callbackCalls{0};
+  std::string mockVersion = "0.9.9";
+  bool mockFail = false;
+
+  const auto makeFetcher = [&]() -> update::Fetcher {
+    return [&](const std::string&, const std::atomic<bool>&) {
+      ++fetchCalls;
+      update::FetchOutcome out;
+      if (mockFail) {
+        out.ok = false;
+        out.error = "模拟离线错误";
+        return out;
+      }
+      update::ReleaseInfo r;
+      r.version = mockVersion;
+      r.tag = "v" + mockVersion;
+      r.name = "LinkScope " + r.tag;
+      r.releaseUrl = "https://github.com/hxhxhxhy1226/LinkScope/releases/tag/" + r.tag;
+      r.downloadUrl = "https://github.com/hxhxhxhy1226/LinkScope/releases/download/" + r.tag +
+                      "/LinkScope-" + mockVersion + "-win64.exe";
+      r.downloadName = "LinkScope-" + mockVersion + "-win64.exe";
+      r.downloadSize = 1880000;
+      r.notes = "更新内容";
+      out.ok = true;
+      out.release = std::move(r);
+      return out;
+    };
+  };
+
+  {
+    update::Options opt;
+    opt.currentVersion = "0.9.8";
+    opt.persistPrefs = true;
+    opt.prefsPath = prefsFile;
+    opt.cacheTtlUs = 3600LL * 1000000;
+    opt.fetcher = makeFetcher();
+    opt.onChanged = [&](const update::UpdateSnapshot&) { ++callbackCalls; };
+    update::UpdateChecker checker(std::move(opt));
+    checker.startAutoCheck();
+    const int64_t deadline = nowMs() + 2000;
+    while (checker.snapshot().checking && nowMs() < deadline) sleepMs(10);
+    const auto s1 = checker.snapshot();
+    CHECK(!s1.checking);
+    CHECK_EQ(s1.status, std::string("update_available"));
+    CHECK(s1.updateAvailable);
+    CHECK(!s1.dismissed);
+    CHECK(s1.latest.has_value() && s1.latest->version == "0.9.9");
+    CHECK_EQ(fetchCalls.load(), 1);
+    CHECK(callbackCalls.load() >= 1);
+
+    // Within TTL cache: triggerCheck(false) must not re-fetch; triggerCheck(true) must re-fetch.
+    checker.triggerCheck(false);
+    CHECK_EQ(fetchCalls.load(), 1);
+
+    // Dismiss 0.9.9 -> dismissed becomes true; force-fetch 0.9.10 -> dismissed becomes false!
+    const auto sDismiss = checker.dismissVersion("0.9.9");
+    CHECK(sDismiss.dismissed);
+    CHECK_EQ(sDismiss.ignoredVersion, std::string("0.9.9"));
+
+    mockVersion = "0.9.10";
+    checker.triggerCheck(true);
+    const int64_t deadline2 = nowMs() + 2000;
+    while (checker.snapshot().checking && nowMs() < deadline2) sleepMs(10);
+    const auto s2 = checker.snapshot();
+    CHECK_EQ(fetchCalls.load(), 2);
+    CHECK(s2.updateAvailable);
+    CHECK(!s2.dismissed);
+    CHECK_EQ(s2.latest->version, std::string("0.9.10"));
+
+    // Toggle autoCheck false and persist.
+    const auto sOff = checker.setAutoCheck(false);
+    CHECK(!sOff.autoCheck);
+    checker.stop(2000);
+  }
+
+  // Reload prefs on an upgraded app (currentVersion == 0.9.10): must report up_to_date & respect autoCheck=false.
+  {
+    const int before = fetchCalls.load();
+    update::Options opt;
+    opt.currentVersion = "0.9.10";
+    opt.persistPrefs = true;
+    opt.prefsPath = prefsFile;
+    opt.fetcher = makeFetcher();
+    update::UpdateChecker checker(std::move(opt));
+    const auto s = checker.snapshot();
+    CHECK(!s.autoCheck);
+    CHECK(!s.updateAvailable);
+    CHECK_EQ(s.status, std::string("up_to_date"));
+    checker.startAutoCheck();
+    sleepMs(40);
+    CHECK_EQ(fetchCalls.load(), before);  // autoCheck=false suppressed auto fetch
+
+    // Manual check failure reports error cleanly.
+    mockFail = true;
+    checker.triggerCheck(true);
+    const int64_t deadline = nowMs() + 2000;
+    while (checker.snapshot().checking && nowMs() < deadline) sleepMs(10);
+    const auto sErr = checker.snapshot();
+    CHECK_EQ(sErr.status, std::string("error"));
+    CHECK_EQ(sErr.error, std::string("模拟离线错误"));
+    checker.stop(2000);
+  }
+
+  DeleteFileW(prefsFile.c_str());
 }
 
 EDT_TEST_MAIN()

@@ -21,6 +21,7 @@
 #include "core/auth.h"
 #include "core/engine.h"
 #include "core/strings.h"
+#include "core/update_checker.h"
 #include "edt_version.h"
 #include "hal/transport.h"
 #include "webserver/api_server.h"
@@ -34,11 +35,13 @@ constexpr wchar_t kMutexName[] = L"Local\\EmbeddedDebugTerminal-7d0c5a8e-2f4b-4c
 constexpr wchar_t kWindowClass[] = L"EmbeddedDebugTerminal.Host.7d0c5a8e";
 constexpr wchar_t kOpenPageMessage[] = L"EmbeddedDebugTerminal.OpenPage.7d0c5a8e";
 constexpr UINT kTrayCallback = WM_APP + 1;
+constexpr UINT kUpdateChangedMsg = WM_APP + 2;
 constexpr UINT kTrayId = 1;
 constexpr UINT_PTR kTrayRetryTimer = 1;
 constexpr UINT kTrayRetryMs = 2000;
 constexpr UINT kMenuOpen = 1;
 constexpr UINT kMenuExit = 2;
+constexpr UINT kMenuUpdate = 3;
 constexpr ULONGLONG kOpenDebounceMs = 1000;  // a double click or a repeated key opens one tab
 constexpr ULONGLONG kInstanceWaitMs = 10000;
 constexpr ULONGLONG kExitLimitMs = 30000;
@@ -58,6 +61,7 @@ struct Host {
   engine::Engine* engine = nullptr;
   auth::SessionManager* sessions = nullptr;
   server::ApiServer* server = nullptr;
+  update::UpdateChecker* updater = nullptr;
 };
 
 void showMessage(const wchar_t* text, UINT icon) {
@@ -166,7 +170,13 @@ bool showTrayIcon(Host* host) {
   nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
   nid.uCallbackMessage = kTrayCallback;
   nid.hIcon = host->icon;
-  const std::wstring tip = std::wstring(EDT_PRODUCT_NAME_W) + L" v" + str::widen(EDT_VERSION_STRING);
+  std::wstring tip = std::wstring(EDT_PRODUCT_NAME_W) + L" v" + str::widen(EDT_VERSION_STRING);
+  if (host->updater) {
+    const update::UpdateSnapshot up = host->updater->snapshot();
+    if (up.updateAvailable && up.latest) {
+      tip += L" (发现新版本 v" + str::widen(up.latest->version) + L")";
+    }
+  }
   lstrcpynW(nid.szTip, tip.c_str(), ARRAYSIZE(nid.szTip));
   // NIM_ADD fails while the taskbar is not ready yet (the caller retries) and when the
   // icon is still there (e.g. after a taskbar DPI change), in which case it is updated.
@@ -216,6 +226,7 @@ void openPage(Host* host, bool explicitRequest) {
 void shutdownServices(Host* host) {
   host->engine->shutdown();
   host->server->stop(1000);
+  if (host->updater) host->updater->stop(300);
   host->sessions->revokeAll();
 }
 
@@ -291,7 +302,16 @@ void exitApp(Host* host) {
 void showMenu(Host* host, int x, int y) {
   const HMENU menu = CreatePopupMenu();
   if (!menu) return;
+  const update::UpdateSnapshot up =
+      host->updater ? host->updater->snapshot() : update::UpdateSnapshot{};
   AppendMenuW(menu, MF_STRING, kMenuOpen, L"打开调试页面");
+  if (up.updateAvailable && up.latest) {
+    const std::wstring label =
+        L"发现新版本 v" + str::widen(up.latest->version) + L" — 前往下载";
+    AppendMenuW(menu, MF_STRING, kMenuUpdate, label.c_str());
+  } else {
+    AppendMenuW(menu, MF_STRING, kMenuUpdate, L"检查更新");
+  }
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(menu, MF_STRING, kMenuExit, L"退出");
   SetMenuDefaultItem(menu, kMenuOpen, FALSE);
@@ -302,8 +322,20 @@ void showMenu(Host* host, int x, int y) {
   const auto command = static_cast<UINT>(TrackPopupMenuEx(menu, flags, x, y, host->hwnd, nullptr));
   PostMessageW(host->hwnd, WM_NULL, 0, 0);
   DestroyMenu(menu);
-  if (command == kMenuOpen) openPage(host, true);
-  else if (command == kMenuExit) exitApp(host);
+  if (command == kMenuOpen) {
+    openPage(host, true);
+  } else if (command == kMenuUpdate) {
+    if (up.updateAvailable && up.latest && update::isAllowedReleaseUrl(up.latest->releaseUrl)) {
+      const std::wstring releaseUrl = str::widen(up.latest->releaseUrl);
+      AllowSetForegroundWindow(ASFW_ANY);
+      ShellExecuteW(nullptr, L"open", releaseUrl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    } else {
+      if (host->updater) host->updater->triggerCheck(true);
+      openPage(host, true);
+    }
+  } else if (command == kMenuExit) {
+    exitApp(host);
+  }
 }
 
 LRESULT CALLBACK hostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -338,6 +370,9 @@ LRESULT CALLBACK hostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         default:
           break;
       }
+      return 0;
+    case kUpdateChangedMsg:
+      if (!host->exiting && host->iconShown) showTrayIcon(host);
       return 0;
     case WM_TIMER:
       if (wp == kTrayRetryTimer && (host->exiting || showTrayIcon(host)))
@@ -397,8 +432,14 @@ int run(HINSTANCE instance, HANDLE* mutex) {
   engineOptions.picker = std::make_shared<app::FileDialogPicker>();
   engine::Engine engine(std::move(engineOptions));
   auth::SessionManager sessions;
+  update::Options updateOptions;
+  updateOptions.currentVersion = EDT_VERSION_STRING;
+  updateOptions.enableNetwork = true;
+  updateOptions.persistPrefs = true;
+  auto updater = std::make_shared<update::UpdateChecker>(std::move(updateOptions));
   server::ServerOptions serverOptions;
   serverOptions.webRoot = webRoot;
+  serverOptions.updateChecker = updater;
   server::ApiServer server(engine, sessions, serverOptions);
   std::string error;
   const int port = server.start(&error);
@@ -409,6 +450,7 @@ int run(HINSTANCE instance, HANDLE* mutex) {
   host.engine = &engine;
   host.sessions = &sessions;
   host.server = &server;
+  host.updater = updater.get();
   host.icon = loadSmallIcon(instance);
   host.taskbarCreatedMsg = RegisterWindowMessageW(L"TaskbarCreated");
   host.openPageMsg = RegisterWindowMessageW(kOpenPageMessage);
@@ -435,6 +477,11 @@ int run(HINSTANCE instance, HANDLE* mutex) {
   ChangeWindowMessageFilterEx(host.hwnd, WM_CLOSE, MSGFLT_ALLOW, nullptr);
   if (!showTrayIcon(&host)) SetTimer(host.hwnd, kTrayRetryTimer, kTrayRetryMs, nullptr);
   openPage(&host, true);
+  HWND notifyHwnd = host.hwnd;
+  updater->setOnChanged([notifyHwnd](const update::UpdateSnapshot&) {
+    if (notifyHwnd) PostMessageW(notifyHwnd, kUpdateChangedMsg, 0, 0);
+  });
+  updater->startAutoCheck();
 
   MSG msg;
   int code = 0;
@@ -449,6 +496,7 @@ int run(HINSTANCE instance, HANDLE* mutex) {
     DispatchMessageW(&msg);
   }
   if (host.exitDone) CloseHandle(host.exitDone);
+  updater->setOnChanged(nullptr);
   // On the normal path exitApp has already shut everything down; otherwise the
   // destructors (server, sessions, engine) do it now.
   return code;
