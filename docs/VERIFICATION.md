@@ -299,3 +299,20 @@ CMake 安装和 CPack ZIP 均只交付产品 EXE、20 个离线页面资源、�
   - `LinkScope-0.9.7-win64.exe`：**1,863,680 B（1.78 MiB）**，SHA-256 `308039bf17d0b5d5edd6a5eddf77f0766e8974928fddd041a76190c9b9e81af4`，`objdump -p` 确认仅依赖 9 个 Windows 系统 DLL。
   - `EmbeddedDebugTerminal-0.9.7-win64.zip`：**1,041,833 B（0.99 MiB）**，SHA-256 `69be5fb53d0777d38c7bb4eb3ff212af1e73c426f8e3b1753c7251cf1ae77a0a`。
   - 隔离中文+空格目录（无 `web/`、无 `drivers/`）启动验证：26 份静态资源 raw + gzip 逐字节一致，`zlgcan.dll` 自动按需释放并逐字节一致，Chrome 0 报错、0 外部网络请求。
+
+---
+
+## v0.9.8 内置更新提醒与旗舰单文件版验收记录
+
+- **测试时间与环境**：2026-12-24，Windows 11 x64，Visual Studio 2022 (MSVC) + MinGW-w64 GCC 13.1.0，Node.js v24.16.0，Google Chrome（CDP 无头端到端）。
+- **双工具链全量自动化回归**：
+  - MSVC Release：12/12 C++ CTest + 146/146 Node 单元/回归测试全部通过，零警告。
+  - MinGW-w64 Release：12/12 C++ CTest + 146/146 Node 单元/回归测试全部通过，零警告。
+- **内置更新提醒与安全边界实测**：
+  - `test_core` 覆盖 SemVer 2.0.0 比较、GitHub JSON 解析、单文件资产优选、恶意/伪造 URL 拦截、API 限流重定向 `Location` 降级解析、6 小时 TTL 缓存、`autoCheck` 持久化、忽略指定版本与更高版本自动恢复提醒。
+  - `test_api` 覆盖 `/api/v1/updates*` 全部 4 个路由的认证/Host/Origin/严格字段校验，并验证 CSP（`connect-src 'self'`）严格未放宽。
+  - 真机原生 `WinHTTP` 实测直连 `https://api.github.com/repos/hxhxhxhy1226/LinkScope/releases/latest` 成功解析最新正式版本与 `LinkScope-*-win64.exe` 下载地址，旧版本号 `0.9.6` 准确识别 `update_available`。
+  - 隔离空白目录单文件运行 + Chrome CDP 端到端实测：27 份内置资源全量 `gzip` 下发，更新横幅、侧栏徽标、纯文本更新弹窗（`<img onerror>` 原样转义）、设置开关、`1280×720 / 640×720 / 640×360` 零横向溢出、0 页面报错、0 控制台报错、0 外部页面网络请求。
+- **单文件交付与依赖审计**：
+  - `LinkScope-0.9.8-win64.exe`：**1,931,264 B（1.84 MiB）**，SHA-256 `231c76f43f99fedd56c493070ce5d022c64c742904ea4216e0a4d80e8ef54bf8`，`objdump -p` 确认仅依赖 10 个 Windows 系统 DLL（含 `WINHTTP.dll`，无外部运行库）。
+  - `EmbeddedDebugTerminal-0.9.8-win64.zip`：**1,075,660 B（1.03 MiB）**，SHA-256 `c86d3d88b5f9e16857f2bfc74462d47acaac9509939cfeebb9a9840ceb4e731d`。

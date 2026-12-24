@@ -446,3 +446,12 @@ Cross-Origin-Resource-Policy: same-origin
   - `POST /can/capture/start` 与 `POST /can/capture/stop`：原生 C++ 流式实时存盘（`csv` UTF-8 BOM 或 `txt` 等宽对齐，可选 `maxFileSizeMb` 按 `_part002` 自动分卷；未传 `path` 时弹出 Windows 原生保存对话框）。
   - `POST /can/detect-baud/start` 与 `POST /can/detect-baud/stop`：快速预设（15 仲裁 + 11 数据）或全范围 BRP 自动识别，结束后自动恢复原通道配置。
 - **新增 SSE 事件**：`can.frame`、`can.status`（每秒上报 fps、总线负载%、TEC/REC、总线状态及 `txTask` / `capture` / `detect` 运行态）、`can.error`、`can.txTask`、`can.capture`、`can.detect`。
+
+## 15. 软件更新检查接口（v0.9.8）
+
+所有更新检查网络请求均由本机 C++ 后端通过 Windows 原生 `WinHTTP` 异步发起，浏览器页面始终保持严格同源（CSP `connect-src 'self'` 不变）。查询结果与偏好原子保存于 `%LOCALAPPDATA%\LinkScope\update_prefs.json`（缓存有效期 6 小时）。
+
+- `GET /updates`：立即返回当前缓存的更新检查状态（不阻塞网络），字段含 `currentVersion`、`autoCheck`、`checking`、`status`（`idle | checking | up_to_date | update_available | error`）、`updateAvailable`、`ignoredVersion`、`dismissed`、`checkedAtUs`、`error` 及 `latest`（含严格校验为 `https://github.com/hxhxhxhy1226/LinkScope/` 前缀的 `releaseUrl`、`downloadUrl`、`downloadName`、`downloadSize` 与纯文本 `notes`）。
+- `POST /updates/check`：请求体 `{}` 或 `{"force": true|false}`，触发后台异步检查并返回当前状态；`force: true` 忽略 6 小时缓存。当 GitHub REST API 触发限流（403/429）时自动降级为 `HEAD /releases/latest` 重定向解析。
+- `PUT /updates/settings`：请求体 `{"autoCheck": true|false}`，持久化启动时自动检查开关。
+- `POST /updates/dismiss`：请求体 `{"version": "X.Y.Z"}` 忽略指定版本提醒（传入 `""` 可恢复提醒）；后续发布更高版本时自动重新提醒。

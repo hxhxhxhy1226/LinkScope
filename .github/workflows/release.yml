@@ -7,9 +7,14 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Optional existing tag name (e.g. v0.9.7) to update release notes/assets'
+        description: 'Optional existing tag name (e.g. v0.9.8) to update release notes/assets'
         required: false
         default: ''
+      prune_old_releases:
+        description: 'Delete all previous GitHub Releases other than this tag'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
@@ -68,3 +73,28 @@ jobs:
             dist/release/LinkScope-*-win64.exe
             dist/release/EmbeddedDebugTerminal-*-win64.zip
             dist/release/SHA256SUMS-*.txt
+
+      - name: Sync GitHub Release title and notes
+        if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.tag != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release edit "$env:RELEASE_TAG" `
+            --title "LinkScope $env:RELEASE_TAG" `
+            --notes-file "dist\release\RELEASE_NOTES.md" `
+            --latest
+
+      - name: Prune superseded GitHub Releases
+        if: env.RELEASE_TAG == 'v0.9.8' || inputs.prune_old_releases == true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $releases = gh release list --limit 100 --json tagName | ConvertFrom-Json
+          foreach ($rel in $releases) {
+            if ($rel.tagName -and $rel.tagName -ne $env:RELEASE_TAG) {
+              Write-Host "Deleting previous GitHub Release: $($rel.tagName)"
+              gh release delete $rel.tagName --yes
+            }
+          }

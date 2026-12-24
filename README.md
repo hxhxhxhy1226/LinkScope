@@ -9,7 +9,7 @@
 Windows C++17 原生服务独占底层硬件通信，系统浏览器提供零外部依赖的离线工作台。<br>
 点击左侧通道即刻直切接收页面，RTT 日志五色分级高亮，收发每一字节真实可核。
 
-![version](https://img.shields.io/badge/version-0.9.7-0969da)
+![version](https://img.shields.io/badge/version-0.9.8-0969da)
 ![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0969da)
 ![Backend](https://img.shields.io/badge/C%2B%2B17-Native%20Win32-1a7f37)
 ![License](https://img.shields.io/badge/License-MIT-1a7f37)
@@ -38,7 +38,7 @@ LinkScope 面向**嵌入式固件开发与现场多协议联调**，由 Windows 
 | **VOFA+ 兼容实时波形** | 内置 `FireWater`（CSV/KV 文本）、`JustFloat`（IEEE-754 float32 LE）与 `CustomFrame`（自定义帧头/类型/缩放/校验）三引擎，支持 16 通道 × 5000 点历史、双游标测量、缩放平移、CSV 导出与底部快捷调参。 |
 | **Modbus 主站与帧解析** | 支持 RTU / TCP 八种常用功能码组帧预览、分段应答匹配、写操作二次确认，精准区分正常应答、异常码、超时、迟到帧与 CRC/MBAP 错帧。 |
 | **CAN / CANFD 全功能工作台 (ZQWL USB-CANFD)** | 支持 `native` USB-CDC 免 DLL 协议与内置可选 `drivers/zlgcan.dll` (x64)；覆盖设备扫描、1/2/4 通道参数/启停/复位/硬件滤波、10 列监控与 6 维过滤、方向隔离同 ID 合并、60 MHz 计算器与 ZLG 字符串反解、0 ms 全速及分组发送调度、原生流式 CSV/TXT 实时存盘（支持按 MB 自动分卷）、多通道总线负载率实时曲线、10,000 条总线错误统计日志、波特率自动识别向导及双通道中继转发。 |
-| **工程原子保存与安全边界** | 仅监听本机 `127.0.0.1`，一次性启动码兑换会话，离线零 CDN 外链；工程配置支持 NTFS 原子保存，关闭或刷新页面不误关设备、不静默重发任何字节。 |
+| **工程原子保存、安全边界与更新提醒** | 仅监听本机 `127.0.0.1`，一次性启动码兑换会话，页面零外部 CDN；内置原生 WinHTTP 后台更新提醒（仅查 GitHub Releases 版本号，可一键关闭或忽略指定版本，离线自动静默跳过），下载新版单文件 EXE 双击即可平滑切换旧实例；工程配置支持 NTFS 原子保存，关闭或刷新页面不误关设备、不静默重发任何字节。 |
 
 <div align="center">
   <img src="docs/assets/preview-terminal.png" width="96%" alt="LinkScope 终端与 RTT 五色日志界面预览">
