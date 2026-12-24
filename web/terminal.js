@@ -60,7 +60,7 @@ let virtualActive = false;
 let lastVTop = '';
 let lastVBot = '';
 let offsetsBuf = new Float64Array(VIEW_ROWS + 1);
-// channelId -> Map<`${direction}\0${peerId}`, { decoder: TextDecoder, lastRow: object|null }>
+// channelId -> Map<`${direction}\0${peerId}`, { carry: Uint8Array|null, lastRow: object|null }>
 const channelStreams = new Map();
 
 const RTT_LEVEL_RE = /^(?:[ \t\r]|\u241b\[[0-9;?]*[A-Za-z])*(?:\[[0-9:. -]+\]\s*)?\[?([IDWE])\//;
@@ -151,6 +151,26 @@ function isLikelyBinaryRow(row) {
   let ctrl = 0;
   let badUtf8 = 0;
   let i = 0;
+  // Skip valid leading continuation bytes completing an incomplete UTF-8 char from the prior row.
+  const pc = row._prevCarry;
+  if (pc && pc.length > 0) {
+    const b0 = pc[0];
+    const need = (b0 >= 0xc2 && b0 <= 0xdf) ? 2 : (b0 >= 0xe0 && b0 <= 0xef) ? 3 : (b0 >= 0xf0 && b0 <= 0xf4) ? 4 : 0;
+    const rem = need - pc.length;
+    if (rem > 0 && rem <= lim) {
+      let ok = true;
+      for (let k = 0; k < rem; k++) {
+        const cb = b[k];
+        if ((cb & 0xc0) !== 0x80) { ok = false; break; }
+        if (pc.length === 1 && k === 0 &&
+            ((b0 === 0xe0 && cb < 0xa0) || (b0 === 0xed && cb > 0x9f) ||
+             (b0 === 0xf0 && cb < 0x90) || (b0 === 0xf4 && cb > 0x8f))) {
+          ok = false; break;
+        }
+      }
+      if (ok) i = rem;
+    }
+  }
   while (i < lim) {
     const c = b[i];
     if (c < 0x80) {
@@ -187,7 +207,7 @@ function isTextShown(row) {
   return row.channelType === 'jlinkRtt' && !isLikelyBinaryRow(row);
 }
 
-const scratchDecoder = new TextDecoder('utf-8');
+const scratchDecoder = new TextDecoder('utf-8', { ignoreBOM: true });
 
 // Computes the exact trailing incomplete UTF-8 byte sequence (0–3 bytes) resulting from
 // feeding (prevCarry, bytes) to a UTF-8 stream decoder, in O(1) inspecting only the tail!
@@ -1073,6 +1093,8 @@ export function initTerminal() {
     filteredHead = 0;
     filteredBytes = 0;
     evicted = 0;
+    fullSyncNeeded = true;
+    if (list) list.replaceChildren();
     notice('已清屏（采集继续）', 'clear');
     rebuild();
     toast('终端日志已清空');
@@ -1136,6 +1158,12 @@ export function initTerminal() {
           prev.inFiltered = true;
           filtered.push(prev);
           filteredBytes += prev.bytes.length;
+          while (filteredCount() > VIEW_ROWS) {
+            const drop = filtered[filteredHead++];
+            drop.inFiltered = false;
+            filteredBytes = Math.max(0, filteredBytes - (drop.bytes ? drop.bytes.length : 0));
+          }
+          if (filteredHead >= VIEW_ROWS) compactFiltered();
           viewDirty = true;
           if (isTerminalVisible()) flush();
           else fullSyncNeeded = true;

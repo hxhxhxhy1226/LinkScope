@@ -12,7 +12,7 @@ import {
 } from './can-common.js';
 
 const TYPES = ['serial', 'jlinkRtt', 'tcpClient', 'tcpServer', 'udp', 'canFd'];
-const BAUD_PRESETS = new Set(['1200', '2400', '4800', '9600', '19200', '38400', '57600', '115200', '230400', '460800', '921600', '1000000', '1500000', '2000000']);
+const BAUD_PRESETS = new Set(['1200', '2400', '4800', '9600', '19200', '38400', '57600', '115200', '230400', '460800', '921600', '1000000', '1500000', '2000000', '3000000', '4000000', '6000000', '12000000']);
 const RTT_SPEED_PRESETS = new Set(['100', '500', '1000', '2000', '4000', '8000', '12000', '20000', '50000']);
 const CUSTOM_FIELDS = {
   'ch-baud': { presets: BAUD_PRESETS, input: 'ch-baud-custom' },

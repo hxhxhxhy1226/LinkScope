@@ -270,7 +270,7 @@ EDT_TEST(read_timeouts_scale_with_baud_and_clamp_safely) {
   };
 
   // High baud rates clamp at lower bound 4 ms and never use Win32 MAXDWORD immediate-1B return.
-  for (uint32_t baud : {19200u, 115200u, 921600u, 1000000u, 2000000u}) {
+  for (uint32_t baud : {19200u, 115200u, 921600u, 1000000u, 2000000u, 3000000u, 6000000u, 12000000u}) {
     const auto t = make(baud);
     CHECK(t.intervalMs != MAXDWORD);
     CHECK(t.totalMultiplierMs == 0);

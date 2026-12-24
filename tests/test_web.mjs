@@ -1318,3 +1318,102 @@ await test('J-Link RTT dialog remembers last chip and connection config across n
     select('a');
   }
 });
+
+await test('High-baud serial presets (3M/4M/6M/12M) and streaming UTF-8 / CH340 32B packet-framing edge cases', async () => {
+  const priorRaf = globalThis.requestAnimationFrame;
+  globalThis.requestAnimationFrame = (fn) => { fn(); return 1; };
+  globalThis.ResizeObserver = class { observe() {} };
+
+  // 1. High-baud dropdown presets restore directly without falling back to "custom"
+  for (const baud of [3000000, 4000000, 6000000, 12000000]) {
+    openChannelDialog({ channel: { id: `ser-${baud}`, type: 'serial', settings: { portName: 'COM11', baudRate: baud, dataBits: 8, parity: 'none', stopBits: 1, flowControl: 'none' } } });
+    assert.equal(get('ch-baud').value, String(baud), `preset ${baud} must select dropdown option directly`);
+    assert.equal(get('ch-baud-custom').hidden, true);
+    await get('ch-cancel').fire('click');
+  }
+
+  const serSlow = { id: 'ser-9600', displayName: 'CH340-9600', type: 'serial', settings: { portName: 'COM11', baudRate: 9600, dataBits: 8, parity: 'none', stopBits: 1, flowControl: 'none' } };
+  const rttSplit = { id: 'rtt-split', displayName: 'RTT-Split', type: 'jlinkRtt', settings: { mode: 'bridge', host: '127.0.0.1', port: 19021 } };
+  S.project.channels.push(serSlow, rttSplit);
+  S.channelMap = new Map(S.project.channels.map((c) => [c.id, c]));
+  S.runtimes.set(serSlow.id, { state: 'running', peers: [] });
+  S.runtimes.set(rttSplit.id, { state: 'running', peers: [] });
+
+  let ts = 9_000_000n;
+  const emitRx = (channelId, bytes, gapUs) => {
+    ts += BigInt(gapUs);
+    emit('data', {
+      channelId, direction: 'rx', timestampUs: String(ts),
+      byteCount: bytes.length, data: util.bytesToB64(Uint8Array.from(bytes)),
+    });
+  };
+  const chooseView = async (value) => {
+    for (const r of viewRadios.values()) r.checked = r.value === value;
+    await viewRadios.get(value).fire('change');
+  };
+
+  try {
+    applyTerminalFilter({ direction: 'both', channelId: '' });
+    await get('btn-clear').fire('click');
+    await chooseView('text');
+
+    // 2. 4-byte emoji split 1+1+1+1 across >15 ms gaps (non-coalesced rows) decodes with zero U+FFFD
+    const emoji = util.utf8('🚀🔥');
+    const beforeEmoji = get('msglist').childElementCount;
+    for (let i = 0; i < emoji.length; i++) emitRx(serSlow.id, emoji.subarray(i, i + 1), 30000n);
+    const emojiRows = get('msglist').children.slice(beforeEmoji);
+    assert.equal(emojiRows.length, 8);
+    assert.equal(emojiRows.map((r) => r.querySelector('.bytes').textContent).join(''), '🚀🔥');
+
+    // 3. 3-byte Chinese split right across MAX_ROW_BYTES (4096 B) boundary preserves exact character
+    const boundary = new Uint8Array(4098);
+    boundary.fill(0x41, 0, 4095); // 4095 'A's + 3-byte '中' (E4 B8 AD) -> E4 in row 1, B8 AD in row 2
+    boundary[4095] = 0xe4; boundary[4096] = 0xb8; boundary[4097] = 0xad;
+    const beforeBoundary = get('msglist').childElementCount;
+    emitRx(serSlow.id, boundary, 60000n);
+    const bRows = get('msglist').children.slice(beforeBoundary);
+    assert.equal(bRows.length, 2);
+    assert.equal(bRows.map((r) => r.querySelector('.bytes').textContent).join(''), 'A'.repeat(4095) + '中');
+
+    // 4. Mid-stream UTF-8 BOM (EF BB BF) across row boundary is preserved (ignoreBOM: true)
+    const beforeBom = get('msglist').childElementCount;
+    emitRx(serSlow.id, [0xef, 0xbb], 60000n);
+    emitRx(serSlow.id, [0xbf, 0x41], 60000n);
+    const bomText = get('msglist').children.slice(beforeBom).map((r) => r.querySelector('.bytes').textContent).join('');
+    assert.equal(bomText, '\uFEFFA', 'mid-stream U+FEFF must not be silently stripped on row reset');
+
+    // 5. CH340 9600 bps 32-byte USB-packet boundary (~33.3 ms wire time per 32 B chunk) coalesces cleanly,
+    //    while a real 60 ms inter-frame pause splits into 2 rows without mangling Chinese UTF-8!
+    const ch340Msg = util.utf8('帧一：串口9600测试中文不会在32字节USB边界被拆乱码');
+    assert.ok(ch340Msg.length > 64);
+    const beforeCh340 = get('msglist').childElementCount;
+    emitRx(serSlow.id, ch340Msg.subarray(0, 32), 100000n);
+    emitRx(serSlow.id, ch340Msg.subarray(32, 64), 34000n); // ~33.3 ms wire time -> ~0.7 ms true silence -> coalesce!
+    emitRx(serSlow.id, ch340Msg.subarray(64), BigInt(Math.ceil((ch340Msg.length - 64) * 10 * 1_000_000 / 9600) + 1000));
+    assert.equal(get('msglist').childElementCount, beforeCh340 + 1, 'continuous 9600 bps 32B USB chunks must coalesce into 1 frame');
+    assert.equal(get('msglist').children.at(-1).querySelector('.bytes').textContent, new TextDecoder().decode(ch340Msg));
+    // Next frame after real 40 ms wire silence + wire time must start a new row
+    const f2 = util.utf8('帧二：独立新行');
+    const f2WireUs = BigInt(Math.ceil(f2.length * 10 * 1_000_000 / 9600));
+    emitRx(serSlow.id, f2, f2WireUs + 40000n);
+    assert.equal(get('msglist').childElementCount, beforeCh340 + 2);
+    assert.equal(get('msglist').children.at(-1).querySelector('.bytes').textContent, '帧二：独立新行');
+
+    // 6. Auto-mode RTT short Chinese row starting with split continuation bytes stays Text (not misdetected as binary Hex)
+    await chooseView('auto');
+    const rttCn = util.utf8('I/传感器温度正常：25.6℃\n');
+    const beforeRttSplit = get('msglist').childElementCount;
+    emitRx(rttSplit.id, rttCn.subarray(0, 3), 60000n); // 'I/' + 1st byte of '传' (0xE4)
+    emitRx(rttSplit.id, rttCn.subarray(3), 60000n);    // starts with 2 continuation bytes (0xBC 0xA0) + rest
+    assert.equal(get('msglist').children.at(-1).querySelector('.bytes').textContent, '传感器温度正常：25.6℃\n');
+  } finally {
+    globalThis.requestAnimationFrame = priorRaf;
+    delete globalThis.ResizeObserver;
+    S.project.channels.splice(-2, 2);
+    S.channelMap = new Map(S.project.channels.map((c) => [c.id, c]));
+    S.runtimes.delete(serSlow.id);
+    S.runtimes.delete(rttSplit.id);
+    await chooseView('auto');
+    select('a');
+  }
+});

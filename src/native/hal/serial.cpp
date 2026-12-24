@@ -124,7 +124,7 @@ using project::StopBits;
 
 constexpr DWORD kReadBufferBytes = 4 * 1024;  // aligns with terminal MAX_ROW_BYTES (4 KiB) & cuts continuous-stream latency on USB-UART drivers
 constexpr DWORD kWriteChunkBytes = 4096;
-constexpr DWORD kDriverQueueBytes = 64 * 1024;
+constexpr DWORD kDriverQueueBytes = 256 * 1024;
 constexpr DWORD kReadTimeoutMs = 45;      // ReadTotalTimeoutConstant (keeps onTick <= 50 ms)
 constexpr DWORD kMinReadIntervalMs = 4;   // ReadIntervalTimeout lower clamp (covers USB polling jitter)
 constexpr DWORD kMaxReadIntervalMs = 20;  // ReadIntervalTimeout upper clamp (covers 1200 bps)
